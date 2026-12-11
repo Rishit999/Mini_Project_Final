@@ -23,6 +23,9 @@ export const bookingApi = {
   getTrainers: () =>
     apiClient.get('/bookings/trainers'),
 
+  getBenefitsStatus: () =>
+    apiClient.get('/bookings/benefits-status'),
+
   getBookings: () =>
     apiClient.get('/bookings'),
 

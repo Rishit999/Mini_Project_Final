@@ -3,9 +3,11 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
+    "predev": "tsc -p ../shared/tsconfig.json",
     "dev": "nodemon",
-    "build": "tsc",
+    "build": "tsc -p ../shared/tsconfig.json && tsc",
     "start": "node dist/index.js",
+    "pretest": "tsc -p ../shared/tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "db:migrate": "prisma migrate dev",

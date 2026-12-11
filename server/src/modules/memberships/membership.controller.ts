@@ -154,7 +154,7 @@ export async function createMembership(req: AuthRequest, res: Response) {
 
 export async function updateMembership(req: AuthRequest, res: Response) {
   try {
-    const id = parseInt(req.params.id);
+    const id = parseInt(String(req.params.id));
     const { status, outstandingDues } = req.body;
     const membership = await prisma.membership.update({ where: { id }, data: { status, outstandingDues } });
     res.json({ success: true, data: membership });

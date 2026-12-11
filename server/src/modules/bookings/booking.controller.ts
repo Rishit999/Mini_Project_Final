@@ -3,9 +3,57 @@ import * as crypto from 'crypto';
 import prisma from '../../config/database';
 import { AuthRequest } from '../../middleware/auth.middleware';
 import { BookingRuleEngine } from '../../rules/BookingRuleEngine';
+import { calculateSlotPricing } from '../../../../shared/dist/membershipBenefits';
+import {
+  getMemberActiveMembershipState,
+  getMemberBenefitsSummary,
+  getMonthlyFreeTrainerSessionsUsed,
+} from '../../utils/membershipBenefits.service';
 
 const engine = new BookingRuleEngine();
 const DEFAULT_SLOT_PRICE = 200; // In Rs.
+
+// GET current member's benefits status (weekly & monthly usage)
+export async function getBenefitsStatus(req: AuthRequest, res: Response) {
+  try {
+    const memberId = req.memberId;
+    if (!memberId) {
+      res.json({
+        success: true,
+        data: {
+          tier: null,
+          hasActiveMembership: false,
+          isExpired: false,
+          benefits: null,
+          effectiveAdvanceDays: 7,
+          weeklyBookingsUsed: 0,
+          weeklyBookingsLimit: 0,
+          weeklyBookingsRemaining: 0,
+          freeTrainerUsedThisMonth: 0,
+          freeTrainerLimitPerMonth: 0,
+          freeTrainerRemainingThisMonth: 0,
+          guestPassesUsedThisMonth: 0,
+          guestPassesLimitPerMonth: 0,
+          guestPassesRemainingThisMonth: 0,
+        },
+      });
+      return;
+    }
+
+    const summary = await getMemberBenefitsSummary(memberId);
+    res.json({ success: true, data: summary });
+  } catch (err: any) {
+    const msg = String(err?.message || '');
+    if (err?.code === 'P2022' || msg.includes('Unknown column') || msg.includes('free_trainer_session_used')) {
+      res.status(500).json({
+        success: false,
+        error: 'Database migration required: missing booking benefits columns. Run prisma migrate deploy.',
+      });
+      return;
+    }
+    res.status(500).json({ success: false, error: 'Failed to fetch benefits status' });
+  }
+}
 
 // GET active coupons
 export async function getCoupons(_req: AuthRequest, res: Response) {
@@ -56,7 +104,7 @@ export async function getTrainers(_req: AuthRequest, res: Response) {
 // Server-authoritative coupon validation
 export async function validateCoupon(req: AuthRequest, res: Response) {
   try {
-    const { code, slotId, trainerId } = req.body;
+    const { code, trainerId } = req.body;
     if (!code) {
       res.status(400).json({ success: false, error: 'Coupon code is required' });
       return;
@@ -78,20 +126,41 @@ export async function validateCoupon(req: AuthRequest, res: Response) {
       return;
     }
 
-    const slotPrice = DEFAULT_SLOT_PRICE;
     let trainerFee = 0;
+    let hasTrainer = false;
     if (trainerId) {
       const trainer = await prisma.trainer.findUnique({ where: { id: parseInt(trainerId) } });
-      if (trainer) trainerFee = Number(trainer.pricePerSlot);
+      if (trainer) {
+        trainerFee = Number(trainer.pricePerSlot);
+        hasTrainer = true;
+      }
     }
-    const subtotal = slotPrice + trainerFee;
-    let discount = 0;
-    if (coupon.discountType === 'PERCENT') {
-      discount = Math.round((subtotal * Number(coupon.value)) / 100);
-    } else {
-      discount = Math.min(subtotal, Number(coupon.value));
+
+    let hasActiveMembership = false;
+    let isExpired = false;
+    let tier: string | null = null;
+    let usedFreeTrainerSessionsThisMonth = 0;
+
+    if (req.memberId) {
+      const memState = await getMemberActiveMembershipState(req.memberId);
+      hasActiveMembership = memState.hasActiveMembership;
+      isExpired = memState.isExpired;
+      tier = memState.membership?.tier ?? null;
+      if (hasActiveMembership && hasTrainer) {
+        usedFreeTrainerSessionsThisMonth = await getMonthlyFreeTrainerSessionsUsed(req.memberId);
+      }
     }
-    const finalAmount = Math.max(0, subtotal - discount);
+
+    const pricing = calculateSlotPricing({
+      baseSlotPrice: DEFAULT_SLOT_PRICE,
+      trainerFee,
+      hasActiveMembership,
+      isExpired,
+      tier,
+      usedFreeTrainerSessionsThisMonth,
+      hasTrainerSelected: hasTrainer,
+      coupon: { discountType: coupon.discountType, value: Number(coupon.value) },
+    });
 
     res.json({
       success: true,
@@ -99,9 +168,13 @@ export async function validateCoupon(req: AuthRequest, res: Response) {
         code: coupon.code,
         discountType: coupon.discountType,
         value: Number(coupon.value),
-        subtotal,
-        discount,
-        finalAmount,
+        subtotal: pricing.amountBeforeCoupon,
+        discount: pricing.couponDiscount,
+        slotIncludedInMembership: pricing.slotIncludedInMembership,
+        slotPricePayable: pricing.slotPricePayable,
+        membershipTier: pricing.membershipTier,
+        freeTrainerSessionUsed: pricing.freeTrainerSessionUsed,
+        finalAmount: pricing.finalAmount,
       },
     });
   } catch {
@@ -120,12 +193,12 @@ export async function checkout(req: AuthRequest, res: Response) {
       return;
     }
 
-    // Run the 5-rule engine
+    // Run the rule engine (membership, expiry, dues, capacity, conflict, zone, advance days, daily & weekly limits)
     const validation = await engine.validate(memberId, parseInt(slotId));
     if (!validation.eligible) {
       res.status(422).json({
         success: false,
-        error: 'Booking not allowed',
+        error: validation.reason || 'Booking not allowed',
         failedRule: validation.failedRule,
         reason: validation.reason,
       });
@@ -146,7 +219,7 @@ export async function checkout(req: AuthRequest, res: Response) {
       return;
     }
 
-    // Server-side price calculation
+    // Server-side price calculation (never trust the client)
     const slotPrice = DEFAULT_SLOT_PRICE;
     let trainerFee = 0;
     let trainerObj: any = null;
@@ -158,10 +231,13 @@ export async function checkout(req: AuthRequest, res: Response) {
       }
     }
 
-    const subtotal = slotPrice + trainerFee;
-    let discount = 0;
-    let couponObj: any = null;
+    const memState = await getMemberActiveMembershipState(memberId);
+    const usedFreeTrainerSessionsThisMonth =
+      memState.hasActiveMembership && trainerObj
+        ? await getMonthlyFreeTrainerSessionsUsed(memberId)
+        : 0;
 
+    let couponObj: any = null;
     if (couponCode) {
       const codeClean = String(couponCode).trim().toUpperCase();
       const now = new Date();
@@ -178,21 +254,44 @@ export async function checkout(req: AuthRequest, res: Response) {
         res.status(400).json({ success: false, error: 'Invalid, expired, or exhausted coupon code' });
         return;
       }
-
-      if (couponObj.discountType === 'PERCENT') {
-        discount = Math.round((subtotal * Number(couponObj.value)) / 100);
-      } else {
-        discount = Math.min(subtotal, Number(couponObj.value));
-      }
     }
 
-    const finalAmount = Math.max(0, subtotal - discount);
+    const pricing = calculateSlotPricing({
+      baseSlotPrice: slotPrice,
+      trainerFee,
+      hasActiveMembership: memState.hasActiveMembership,
+      isExpired: memState.isExpired,
+      tier: memState.membership?.tier ?? null,
+      usedFreeTrainerSessionsThisMonth,
+      hasTrainerSelected: Boolean(trainerObj),
+      coupon: couponObj
+        ? { discountType: couponObj.discountType, value: Number(couponObj.value) }
+        : null,
+    });
+
+    const finalAmount = pricing.finalAmount;
     const transactionId = `TXN-${Date.now()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
     const qrToken = `GYMVERSE-BK-${slotId}-${transactionId}`;
 
-    const methodEnum = ['UPI', 'CARD', 'NET_BANKING', 'CASH', 'WALLET'].includes(paymentMethod)
+    const isFreeMembershipBooking =
+      pricing.slotIncludedInMembership && pricing.effectiveTrainerFee === 0 && finalAmount === 0;
+
+    const methodEnum = isFreeMembershipBooking
+      ? 'MEMBERSHIP'
+      : ['UPI', 'CARD', 'NET_BANKING', 'CASH', 'WALLET'].includes(paymentMethod)
       ? paymentMethod
       : 'UPI';
+
+    const noteParts: string[] = [];
+    if (pricing.slotIncludedInMembership && pricing.membershipTier) {
+      noteParts.push(`Included in ${pricing.membershipTier} membership`);
+    }
+    noteParts.push(`Section: ${slot.section.name}`);
+    if (pricing.freeTrainerSessionUsed) {
+      noteParts.push('Free trainer session used');
+    } else if (pricing.effectiveTrainerFee > 0 && trainerObj) {
+      noteParts.push(`Trainer fee: ${trainerObj.name}`);
+    }
 
     // Atomic transaction
     const result = await prisma.$transaction(async (tx) => {
@@ -202,6 +301,7 @@ export async function checkout(req: AuthRequest, res: Response) {
           memberId,
           slotId: parseInt(slotId),
           trainerId: trainerObj ? trainerObj.id : null,
+          freeTrainerSessionUsed: pricing.freeTrainerSessionUsed,
           status: 'CONFIRMED',
           qrToken,
         },
@@ -212,20 +312,23 @@ export async function checkout(req: AuthRequest, res: Response) {
         },
       });
 
-      // 2. Create payment
+      // 2. Create payment (amount 0 & method MEMBERSHIP for included free bookings; trainer fee only when unpaid trainer applies)
       const payment = await tx.payment.create({
         data: {
           memberId,
           bookingId: booking.id,
-          amount: subtotal,
-          discount,
+          amount: pricing.grossAmount,
+          membershipDiscount: 0,
+          membershipTier: pricing.membershipTier,
+          freeTrainerSessionUsed: pricing.freeTrainerSessionUsed,
+          discount: pricing.couponDiscount,
           couponCode: couponObj ? couponObj.code : null,
           couponId: couponObj ? couponObj.id : null,
           finalAmount,
           method: methodEnum,
           status: 'PAID',
           transactionId,
-          notes: `Slot booking payment - Section: ${slot.section.name}`,
+          notes: noteParts.join(' | '),
         },
       });
 
@@ -254,10 +357,11 @@ export async function checkout(req: AuthRequest, res: Response) {
 
     res.status(201).json({
       success: true,
-      message: 'Payment successful and slot booked!',
+      message: finalAmount === 0 ? 'Booking confirmed!' : 'Payment successful and slot booked!',
       data: {
         booking: result.booking,
         payment: result.payment,
+        pricing,
         qrToken,
       },
     });
@@ -331,10 +435,15 @@ export async function getBookings(req: AuthRequest, res: Response) {
       include: {
         slot: { include: { section: { select: { name: true, type: true, color: true } }, trainer: { select: { name: true } } } },
         member: { select: { firstName: true, lastName: true } },
+        payments: { orderBy: { createdAt: 'desc' }, take: 1 },
       },
       orderBy: { bookedAt: 'desc' },
     });
-    res.json({ success: true, data: bookings });
+    const normalized = bookings.map((b) => ({
+      ...b,
+      payment: b.payments?.[0] ?? null,
+    }));
+    res.json({ success: true, data: normalized });
   } catch {
     res.status(500).json({ success: false, error: 'Failed to fetch bookings' });
   }
@@ -378,7 +487,7 @@ export async function cancelBooking(req: AuthRequest, res: Response) {
     const cancelReasonStr = reason || 'Change of plans';
     const notesToSave = userNotes ? `${cancelReasonStr}: ${userNotes}` : cancelReasonStr;
 
-    let refundedAmount = 200;
+    let refundedAmount = 0;
 
     await prisma.$transaction(async (tx) => {
       // 1. Mark booking as CANCELLED with cancellation reason
@@ -399,7 +508,7 @@ export async function cancelBooking(req: AuthRequest, res: Response) {
         },
       });
 
-      // 3. Mark related payment as REFUNDED (simulated refund)
+      // 3. Refund only when money was actually paid; free membership bookings create no refund
       const payment = await tx.payment.findFirst({
         where: {
           bookingId: id,
@@ -408,8 +517,9 @@ export async function cancelBooking(req: AuthRequest, res: Response) {
         orderBy: { createdAt: 'desc' },
       });
 
-      if (payment) {
-        refundedAmount = Number(payment.finalAmount);
+      const paidAmount = payment ? Number(payment.finalAmount ?? 0) : 0;
+      if (payment && paidAmount > 0) {
+        refundedAmount = paidAmount;
         await tx.payment.update({
           where: { id: payment.id },
           data: {

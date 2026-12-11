@@ -13,7 +13,7 @@ export async function getAchievements(_req: AuthRequest, res: Response) {
 
 export async function getMemberAchievements(req: AuthRequest, res: Response) {
   try {
-    const memberId = parseInt(req.params.memberId);
+    const memberId = parseInt(String(req.params.memberId));
     if (req.userRole !== 'ADMIN' && req.memberId !== memberId) {
       res.status(403).json({ success: false, error: 'Access denied' }); return;
     }

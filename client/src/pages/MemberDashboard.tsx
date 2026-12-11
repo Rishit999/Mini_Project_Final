@@ -8,6 +8,7 @@ import { useAuthStore } from '../stores/authStore';
 import { memberApi, membershipApi, achievementApi } from '../api/gym.api';
 import { bookingApi } from '../api/booking.api';
 import toast from 'react-hot-toast';
+import { getMembershipBenefits } from '../../../shared/src/membershipBenefits';
 
 export default function MemberDashboard() {
   const { member, user, activeMembership, setActiveMembership } = useAuthStore();
@@ -63,6 +64,14 @@ export default function MemberDashboard() {
   const daysLeft = currentMembership?.endDate ? differenceInDays(new Date(currentMembership.endDate), new Date()) : 0;
   const isExpiringSoon = daysLeft <= 7 && daysLeft > 0;
   const isExpired = currentMembership && daysLeft <= 0;
+
+  const fallbackBenefits = currentMembership && !isExpired ? getMembershipBenefits(currentMembership.tier) : null;
+  const benefitsSummary = stats?.benefitsSummary;
+  const weeklyUsed = benefitsSummary?.weeklyBookingsUsed ?? 0;
+  const weeklyRemaining = benefitsSummary?.weeklyBookingsRemaining ?? fallbackBenefits?.includedBookingsPerWeek ?? 0;
+  const weeklyLimit = benefitsSummary?.weeklyBookingsLimit ?? fallbackBenefits?.includedBookingsPerWeek ?? 0;
+  const trainerRemaining = benefitsSummary?.freeTrainerRemainingThisMonth ?? fallbackBenefits?.freeTrainerSessionsPerMonth ?? 0;
+  const trainerLimit = benefitsSummary?.freeTrainerLimitPerMonth ?? fallbackBenefits?.freeTrainerSessionsPerMonth ?? 0;
 
   if (loading) return (
     <div className="min-h-screen bg-[#101113] flex items-center justify-center">
@@ -223,6 +232,28 @@ export default function MemberDashboard() {
                       className={`h-full rounded-full transition-all duration-500 ${isExpired ? 'bg-[#FF7A80]' : 'bg-[#F0323C]'}`}
                       style={{ width: `${Math.max(0, Math.min(100, (daysLeft / 90) * 100))}%` }}
                     />
+                  </div>
+
+                  {/* Weekly & monthly plan benefits */}
+                  <div className="grid grid-cols-3 gap-3 mt-5 pt-5 border-t border-[#2A2C30]">
+                    <div className="bg-[#101113] border border-[#2A2C30] rounded-lg p-3">
+                      <p className="text-[11px] text-[#A3A6AB] mb-1">Bookings Used This Week</p>
+                      <p className="font-display text-sm font-bold text-white">
+                        {weeklyLimit === 'unlimited' ? `${weeklyUsed} used` : `${weeklyUsed} / ${weeklyLimit}`}
+                      </p>
+                    </div>
+                    <div className="bg-[#101113] border border-[#2A2C30] rounded-lg p-3">
+                      <p className="text-[11px] text-[#A3A6AB] mb-1">Bookings Left This Week</p>
+                      <p className="font-display text-sm font-bold text-white">
+                        {weeklyRemaining === 'unlimited' ? 'Unlimited' : `${weeklyRemaining} left`}
+                      </p>
+                    </div>
+                    <div className="bg-[#101113] border border-[#2A2C30] rounded-lg p-3">
+                      <p className="text-[11px] text-[#A3A6AB] mb-1">Free Trainer Left (Month)</p>
+                      <p className="font-display text-sm font-bold text-white">
+                        {trainerRemaining === 'unlimited' ? 'Unlimited' : `${trainerRemaining} / ${trainerLimit}`}
+                      </p>
+                    </div>
                   </div>
                 </>
               ) : (

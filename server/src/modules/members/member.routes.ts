@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { getMembers, getMember, updateMember, getMemberStats } from './member.controller';
 import { authenticate, requireAdmin } from '../../middleware/auth.middleware';
 
-const router = Router();
+const router: Router = Router();
 
 router.use(authenticate);
 router.get('/', requireAdmin, getMembers);

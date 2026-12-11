@@ -17,7 +17,7 @@ export async function getSections(_req: AuthRequest, res: Response) {
 export async function getSectionById(req: AuthRequest, res: Response) {
   try {
     const section = await prisma.gymSection.findUnique({
-      where: { id: parseInt(req.params.id) },
+      where: { id: parseInt(String(req.params.id)) },
       include: { equipment: true },
     });
     if (!section) { res.status(404).json({ success: false, error: 'Section not found' }); return; }

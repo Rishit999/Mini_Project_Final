@@ -1,5 +1,22 @@
 // Mock data fallback for standalone frontend mode (when backend is offline)
 // Uses per-user storage in localStorage so user actions persist isolated per account!
+import {
+  addDays,
+  differenceInCalendarDays,
+  endOfMonth,
+  endOfWeek,
+  isSameDay,
+  startOfDay,
+  startOfMonth,
+  startOfWeek,
+} from 'date-fns';
+import {
+  calculateSlotPricing,
+  getMembershipBenefits,
+  getRemainingBenefit,
+  isZoneAllowedForTier,
+  normalizeTier,
+} from '../../../shared/src/membershipBenefits';
 
 const STORAGE_KEY_USER_BOOKINGS = 'gymverse_mock_user_bookings_v2';
 const STORAGE_KEY_USER_MEMBERSHIPS = 'gymverse_mock_user_memberships_v2';
@@ -7,6 +24,7 @@ const STORAGE_KEY_REGISTERED_USERS = 'gymverse_mock_registered_users_v2';
 const STORAGE_KEY_PAYMENTS = 'gymverse_mock_payments';
 const STORAGE_KEY_COUPONS = 'gymverse_mock_coupons';
 const STORAGE_KEY_TRAINERS = 'gymverse_mock_trainers';
+const STORAGE_KEY_RULES = 'gymverse_mock_rules';
 
 // Legacy keys for one-time safe migration
 const LEGACY_STORAGE_KEY_BOOKINGS = 'gymverse_mock_bookings';
@@ -157,7 +175,7 @@ export function getStoredBookings(email?: string): any[] {
           date: new Date().toISOString(),
           startTime: '07:00',
           endTime: '08:00',
-          section: { name: 'Cardio Zone', color: '#F0323C' },
+          section: { name: 'Cardio Zone', type: 'CARDIO', color: '#F0323C' },
           trainer: { name: 'Arjun Sharma' },
         },
       },
@@ -169,7 +187,7 @@ export function getStoredBookings(email?: string): any[] {
           date: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString(),
           startTime: '18:00',
           endTime: '19:00',
-          section: { name: 'Weight Training', color: '#3b82f6' },
+          section: { name: 'Weight Training', type: 'WEIGHTS', color: '#3b82f6' },
           trainer: { name: 'Arjun Sharma' },
         },
       },
@@ -225,6 +243,8 @@ export function getStoredPayments(): any[] {
       member: { firstName: 'Demo', lastName: 'Member', user: { email: 'demo@gymverse.com' } },
       membership: { tier: 'PREMIUM' },
       amount: 2999,
+      membershipDiscount: 0,
+      membershipTier: 'PREMIUM',
       discount: 0,
       couponCode: null,
       finalAmount: 2999,
@@ -239,6 +259,8 @@ export function getStoredPayments(): any[] {
       member: { firstName: 'Demo', lastName: 'Member', user: { email: 'demo@gymverse.com' } },
       booking: { slot: { section: { name: 'Cardio Zone' } } },
       amount: 399,
+      membershipDiscount: 0,
+      membershipTier: 'PREMIUM',
       discount: 40,
       couponCode: 'FIT10',
       finalAmount: 359,
@@ -253,6 +275,8 @@ export function getStoredPayments(): any[] {
       member: { firstName: 'Rahul', lastName: 'Verma', user: { email: 'rahul@example.com' } },
       membership: { tier: 'VIP' },
       amount: 4999,
+      membershipDiscount: 0,
+      membershipTier: 'VIP',
       discount: 100,
       couponCode: 'WELCOME100',
       finalAmount: 4899,
@@ -267,6 +291,8 @@ export function getStoredPayments(): any[] {
       member: { firstName: 'Pooja', lastName: 'Patel', user: { email: 'pooja@example.com' } },
       booking: { slot: { section: { name: 'Weight Training' } } },
       amount: 200,
+      membershipDiscount: 0,
+      membershipTier: null,
       discount: 0,
       couponCode: null,
       finalAmount: 200,
@@ -341,13 +367,326 @@ export const MOCK_COUPONS = [
 ];
 
 const DEFAULT_SLOTS = [
-  { id: 101, sectionId: 2, startTime: '06:00', endTime: '07:00', capacity: 25, bookedCount: 12, status: 'AVAILABLE', section: { id: 2, name: 'Weight Training', color: '#F0323C' }, trainer: { name: 'Arjun Sharma' } },
-  { id: 102, sectionId: 1, startTime: '07:30', endTime: '08:30', capacity: 30, bookedCount: 20, status: 'AVAILABLE', section: { id: 1, name: 'Cardio Zone', color: '#F0323C' }, trainer: { name: 'Ravi Kumar' } },
-  { id: 103, sectionId: 3, startTime: '09:00', endTime: '10:00', capacity: 20, bookedCount: 8, status: 'AVAILABLE', section: { id: 3, name: 'Yoga Studio', color: '#F0323C' }, trainer: { name: 'Priya Nair' } },
-  { id: 104, sectionId: 4, startTime: '17:00', endTime: '18:00', capacity: 10, bookedCount: 4, status: 'AVAILABLE', section: { id: 4, name: 'Personal Training', color: '#F0323C' }, trainer: { name: 'Meera Pillai' } },
-  { id: 105, sectionId: 2, startTime: '18:30', endTime: '19:30', capacity: 25, bookedCount: 25, status: 'FULL', section: { id: 2, name: 'Weight Training', color: '#F0323C' }, trainer: { name: 'Arjun Sharma' } },
-  { id: 106, sectionId: 1, startTime: '20:00', endTime: '21:00', capacity: 30, bookedCount: 11, status: 'AVAILABLE', section: { id: 1, name: 'Cardio Zone', color: '#F0323C' }, trainer: { name: 'Ravi Kumar' } },
+  { id: 101, sectionId: 2, startTime: '06:00', endTime: '07:00', capacity: 25, bookedCount: 12, status: 'AVAILABLE', section: { id: 2, name: 'Weight Training', type: 'WEIGHTS', color: '#F0323C' }, trainer: { name: 'Arjun Sharma' } },
+  { id: 102, sectionId: 1, startTime: '07:30', endTime: '08:30', capacity: 30, bookedCount: 20, status: 'AVAILABLE', section: { id: 1, name: 'Cardio Zone', type: 'CARDIO', color: '#F0323C' }, trainer: { name: 'Ravi Kumar' } },
+  { id: 103, sectionId: 3, startTime: '09:00', endTime: '10:00', capacity: 20, bookedCount: 8, status: 'AVAILABLE', section: { id: 3, name: 'Yoga Studio', type: 'YOGA', color: '#F0323C' }, trainer: { name: 'Priya Nair' } },
+  { id: 104, sectionId: 4, startTime: '17:00', endTime: '18:00', capacity: 10, bookedCount: 4, status: 'AVAILABLE', section: { id: 4, name: 'Personal Training', type: 'PERSONAL_TRAINING', color: '#F0323C' }, trainer: { name: 'Meera Pillai' } },
+  { id: 105, sectionId: 2, startTime: '18:30', endTime: '19:30', capacity: 25, bookedCount: 25, status: 'FULL', section: { id: 2, name: 'Weight Training', type: 'WEIGHTS', color: '#F0323C' }, trainer: { name: 'Arjun Sharma' } },
+  { id: 106, sectionId: 1, startTime: '20:00', endTime: '21:00', capacity: 30, bookedCount: 11, status: 'AVAILABLE', section: { id: 1, name: 'Cardio Zone', type: 'CARDIO', color: '#F0323C' }, trainer: { name: 'Ravi Kumar' } },
 ];
+
+export function getStoredRules(): any[] {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY_RULES);
+    if (saved) return JSON.parse(saved);
+  } catch { }
+  const initial = [
+    { id: 1, ruleKey: 'MAX_BOOKINGS_PER_DAY', ruleValue: '3', description: 'Maximum slots per day', isActive: true },
+    { id: 2, ruleKey: 'MAX_BOOKINGS_PER_WEEK', ruleValue: '10', description: 'Weekly limit for members', isActive: true },
+    { id: 3, ruleKey: 'BOOKING_ADVANCE_DAYS', ruleValue: '7', description: 'Days in advance booking allowed', isActive: true },
+    { id: 4, ruleKey: 'MAX_OUTSTANDING_DUES', ruleValue: '0', description: 'Max allowed dues to book', isActive: true },
+  ];
+  try { localStorage.setItem(STORAGE_KEY_RULES, JSON.stringify(initial)); } catch { }
+  return initial;
+}
+
+export function saveStoredRules(rules: any[]) {
+  try { localStorage.setItem(STORAGE_KEY_RULES, JSON.stringify(rules)); } catch { }
+}
+
+function getRulesMap(): Record<string, string> {
+  const rules = getStoredRules();
+  const map: Record<string, string> = {};
+  for (const r of rules) {
+    if (r.isActive !== false) {
+      map[r.ruleKey] = String(r.ruleValue);
+    }
+  }
+  return map;
+}
+
+function parseYmdLocal(dateStr?: string): Date {
+  if (!dateStr) return startOfDay(new Date());
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr).trim());
+  if (m) {
+    return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0);
+  }
+  const parsed = new Date(dateStr);
+  return Number.isNaN(parsed.getTime()) ? startOfDay(new Date()) : startOfDay(parsed);
+}
+
+function countActiveBookingsForSlotId(slotId: number): number {
+  const all = getStoredUserBookings();
+  let count = 0;
+  for (const list of Object.values(all)) {
+    if (!Array.isArray(list)) continue;
+    for (const b of list) {
+      if (b?.slot?.id === slotId && (b.status === 'CONFIRMED' || b.status === 'PENDING')) {
+        count += 1;
+      }
+    }
+  }
+  return count;
+}
+
+export function getMockSlotsForDate(dateStr?: string, sectionId?: number) {
+  const today = startOfDay(new Date());
+  const targetDate = parseYmdLocal(dateStr);
+  const dayOffset = differenceInCalendarDays(targetDate, today);
+  if (dayOffset < 0) return [];
+
+  const filteredTemplates = sectionId
+    ? DEFAULT_SLOTS.filter((s) => s.sectionId === Number(sectionId))
+    : DEFAULT_SLOTS;
+
+  return filteredTemplates.map((tpl) => {
+    const id = dayOffset === 0 ? tpl.id : dayOffset * 1000 + tpl.id;
+    const extraBooked = countActiveBookingsForSlotId(id);
+    const bookedCount = Math.min(tpl.capacity, tpl.bookedCount + extraBooked);
+    return {
+      ...tpl,
+      id,
+      date: targetDate.toISOString(),
+      bookedCount,
+      status: bookedCount >= tpl.capacity ? 'FULL' : 'AVAILABLE',
+    };
+  });
+}
+
+function resolveMockSlotById(slotId: number) {
+  const idNum = Number(slotId);
+  if (!Number.isFinite(idNum) || idNum <= 0) return null;
+  const dayOffset = idNum >= 1000 ? Math.floor(idNum / 1000) : 0;
+  const baseId = idNum >= 1000 ? idNum % 1000 : idNum;
+  const tpl = DEFAULT_SLOTS.find((s) => s.id === baseId);
+  if (!tpl) return null;
+
+  const targetDate = addDays(startOfDay(new Date()), dayOffset);
+  const extraBooked = countActiveBookingsForSlotId(idNum);
+  const bookedCount = Math.min(tpl.capacity, tpl.bookedCount + extraBooked);
+
+  return {
+    ...tpl,
+    id: idNum,
+    date: targetDate.toISOString(),
+    bookedCount,
+    status: bookedCount >= tpl.capacity ? 'FULL' : 'AVAILABLE',
+  };
+}
+
+function getMockActiveMembershipState(email: string) {
+  const mem = getStoredMembership(email);
+  if (!mem || mem.status !== 'ACTIVE') {
+    return { membership: null, isExpired: false, hasActiveMembership: false };
+  }
+  const isExpired = mem.endDate ? new Date(mem.endDate) < startOfDay(new Date()) : false;
+  return {
+    membership: mem,
+    isExpired,
+    hasActiveMembership: !isExpired,
+  };
+}
+
+function isCountedBookingStatus(status?: string): boolean {
+  return status === 'CONFIRMED' || status === 'PENDING' || status === 'COMPLETED';
+}
+
+function getMockWeeklyBookingCount(email: string, referenceDate = new Date()): number {
+  const weekStart = startOfWeek(referenceDate, { weekStartsOn: 1 });
+  const weekEnd = endOfWeek(referenceDate, { weekStartsOn: 1 });
+  const bookings = getStoredBookings(email);
+
+  return bookings.filter((b) => {
+    if (!isCountedBookingStatus(b?.status)) return false;
+    const d = b?.slot?.date ? new Date(b.slot.date) : new Date(b.bookedAt || Date.now());
+    return d >= weekStart && d <= weekEnd;
+  }).length;
+}
+
+function getMockMonthlyFreeTrainerUsed(email: string, referenceDate = new Date()): number {
+  const monthStart = startOfMonth(referenceDate);
+  const monthEnd = endOfMonth(referenceDate);
+  const bookings = getStoredBookings(email);
+
+  return bookings.filter((b) => {
+    if (!isCountedBookingStatus(b?.status)) return false;
+    if (!b?.freeTrainerSessionUsed) return false;
+    const d = b?.bookedAt ? new Date(b.bookedAt) : new Date();
+    return d >= monthStart && d <= monthEnd;
+  }).length;
+}
+
+export function getMockBenefitsSummary(email: string) {
+  const now = new Date();
+  const { membership, isExpired, hasActiveMembership } = getMockActiveMembershipState(email);
+  const benefits = hasActiveMembership && membership ? getMembershipBenefits(membership.tier) : null;
+
+  const rulesMap = getRulesMap();
+  const parsedAdv = parseInt(rulesMap['BOOKING_ADVANCE_DAYS'] ?? '7', 10);
+  const globalAdvanceDays = Number.isFinite(parsedAdv) && parsedAdv > 0 ? parsedAdv : 7;
+  const effectiveAdvanceDays = Math.max(globalAdvanceDays, benefits?.advanceBookingDays ?? 7);
+
+  const weeklyBookingsUsed = getMockWeeklyBookingCount(email, now);
+  const freeTrainerUsedThisMonth = getMockMonthlyFreeTrainerUsed(email, now);
+  const guestPassesUsedThisMonth = 0;
+
+  const weeklyLimit = benefits ? benefits.includedBookingsPerWeek : 0;
+  const trainerLimit = benefits ? benefits.freeTrainerSessionsPerMonth : 0;
+  const guestLimit = benefits ? (benefits.tier === 'VIP' ? 'unlimited' : benefits.tier === 'PREMIUM' ? 2 : 0) : 0;
+
+  return {
+    tier: benefits?.tier ?? null,
+    hasActiveMembership,
+    isExpired,
+    benefits,
+    effectiveAdvanceDays,
+    weeklyBookingsUsed,
+    weeklyBookingsLimit: weeklyLimit,
+    weeklyBookingsRemaining: benefits ? getRemainingBenefit(weeklyLimit, weeklyBookingsUsed) : 0,
+    freeTrainerUsedThisMonth,
+    freeTrainerLimitPerMonth: trainerLimit,
+    freeTrainerRemainingThisMonth: benefits ? getRemainingBenefit(trainerLimit, freeTrainerUsedThisMonth) : 0,
+    guestPassesUsedThisMonth,
+    guestPassesLimitPerMonth: guestLimit,
+    guestPassesRemainingThisMonth: benefits ? getRemainingBenefit(guestLimit, guestPassesUsedThisMonth) : 0,
+  };
+}
+
+export function validateMockBooking(email: string, slotId: number): { eligible: boolean; failedRule?: string; reason?: string } {
+  const rulesMap = getRulesMap();
+  const { membership, isExpired } = getMockActiveMembershipState(email);
+
+  // 1. Active membership
+  if (!membership) {
+    return {
+      eligible: false,
+      failedRule: 'ActiveMembershipRule',
+      reason: 'You do not have an active membership. Please subscribe to a plan to book slots.',
+    };
+  }
+
+  // 2. Expiry
+  if (isExpired) {
+    return {
+      eligible: false,
+      failedRule: 'MembershipExpiryRule',
+      reason: `Your membership expired on ${new Date(membership.endDate).toLocaleDateString('en-IN')}. Please renew to continue booking.`,
+    };
+  }
+
+  // 3. Outstanding dues
+  const maxDues = parseFloat(rulesMap['MAX_OUTSTANDING_DUES'] ?? '0');
+  const dues = Number(membership.outstandingDues ?? 0);
+  if (dues > maxDues) {
+    return {
+      eligible: false,
+      failedRule: 'OutstandingDuesRule',
+      reason: `You have outstanding dues of ₹${dues.toFixed(2)}. Please clear all dues before booking a slot.`,
+    };
+  }
+
+  // 4. Slot capacity
+  const slot = resolveMockSlotById(slotId);
+  if (!slot) {
+    return { eligible: false, failedRule: 'SlotCapacityRule', reason: 'The selected slot does not exist.' };
+  }
+  if (slot.status === 'CANCELLED') {
+    return { eligible: false, failedRule: 'SlotCapacityRule', reason: 'This slot has been cancelled.' };
+  }
+  if (slot.bookedCount >= slot.capacity) {
+    return {
+      eligible: false,
+      failedRule: 'SlotCapacityRule',
+      reason: `This slot is fully booked (${slot.bookedCount}/${slot.capacity} spots taken). Please choose another slot.`,
+    };
+  }
+
+  // 5. Conflicting booking
+  const bookings = getStoredBookings(email);
+  const slotDate = new Date(slot.date);
+  const duplicate = bookings.find(
+    (b) => b?.slot?.id === slot.id && (b.status === 'CONFIRMED' || b.status === 'PENDING')
+  );
+  if (duplicate) {
+    return { eligible: false, failedRule: 'ConflictingBookingRule', reason: 'You have already booked this slot.' };
+  }
+
+  const conflict = bookings.find((b) => {
+    if (b.status !== 'CONFIRMED' && b.status !== 'PENDING') return false;
+    const bDate = b?.slot?.date ? new Date(b.slot.date) : null;
+    return bDate && isSameDay(bDate, slotDate) && b?.slot?.startTime === slot.startTime;
+  });
+  if (conflict) {
+    return {
+      eligible: false,
+      failedRule: 'ConflictingBookingRule',
+      reason: `You already have a booking at ${slot.startTime} on ${slotDate.toLocaleDateString('en-IN')}. Cancel it first to book this slot.`,
+    };
+  }
+
+  // 6. Zone access
+  if (!isZoneAllowedForTier(membership.tier, slot.section)) {
+    const tier = normalizeTier(membership.tier) || String(membership.tier).toUpperCase();
+    return {
+      eligible: false,
+      failedRule: 'ZoneAccessRule',
+      reason:
+        tier === 'BASIC'
+          ? 'Your BASIC plan includes Cardio Zone only. Upgrade to book this zone.'
+          : `Your ${tier} plan does not include ${slot.section.name}. Upgrade to book this zone.`,
+    };
+  }
+
+  // 7. Advance booking window
+  const parsedGlobalAdv = parseInt(rulesMap['BOOKING_ADVANCE_DAYS'] ?? '7', 10);
+  const globalAdvanceDays = Number.isFinite(parsedGlobalAdv) && parsedGlobalAdv > 0 ? parsedGlobalAdv : 7;
+  const benefits = getMembershipBenefits(membership.tier);
+  const allowedAdvanceDays = Math.max(globalAdvanceDays, benefits?.advanceBookingDays ?? 7);
+  const diffDays = differenceInCalendarDays(startOfDay(slotDate), startOfDay(new Date()));
+
+  if (diffDays < 0) {
+    return { eligible: false, failedRule: 'AdvanceBookingWindowRule', reason: 'Cannot book a slot in the past.' };
+  }
+  if (diffDays > allowedAdvanceDays) {
+    const tier = benefits?.tier ?? String(membership.tier).toUpperCase();
+    return {
+      eligible: false,
+      failedRule: 'AdvanceBookingWindowRule',
+      reason: `Your ${tier} plan allows booking up to ${allowedAdvanceDays} days in advance.`,
+    };
+  }
+
+  // 8. Global daily limit
+  const parsedMaxDay = parseInt(rulesMap['MAX_BOOKINGS_PER_DAY'] ?? '3', 10);
+  if (Number.isFinite(parsedMaxDay) && parsedMaxDay > 0) {
+    const dailyCount = bookings.filter((b) => {
+      if (!isCountedBookingStatus(b?.status)) return false;
+      const bDate = b?.slot?.date ? new Date(b.slot.date) : null;
+      return bDate && isSameDay(bDate, slotDate);
+    }).length;
+    if (dailyCount >= parsedMaxDay) {
+      return {
+        eligible: false,
+        failedRule: 'DailyBookingLimitRule',
+        reason: `Daily booking limit reached (${parsedMaxDay} bookings per day).`,
+      };
+    }
+  }
+
+  // 9. Plan weekly limit
+  if (benefits && benefits.includedBookingsPerWeek !== 'unlimited') {
+    const weeklyCount = getMockWeeklyBookingCount(email, slotDate);
+    if (weeklyCount >= benefits.includedBookingsPerWeek) {
+      return {
+        eligible: false,
+        failedRule: 'WeeklyBookingLimitRule',
+        reason: `You have used all ${benefits.includedBookingsPerWeek} bookings included in your ${benefits.tier} plan this week. Your allowance resets on Monday, or upgrade your plan.`,
+      };
+    }
+  }
+
+  return { eligible: true };
+}
 
 
 
@@ -357,7 +696,71 @@ export function getMockResponse(method: string, url: string, data?: any): any {
 
   // Auth: Register
   if (cleanUrl === '/auth/register') {
-    const regEmail = (data?.email || 'newmember@gymverse.com').trim().toLowerCase();
+    const requestedRole = String(data?.role || 'MEMBER').trim().toUpperCase();
+    if (requestedRole !== 'MEMBER' && requestedRole !== 'ADMIN') {
+      return {
+        status: 400,
+        data: { success: false, error: 'Invalid role selected' },
+      };
+    }
+
+    const regEmail = String(data?.email || '').trim().toLowerCase();
+    if (!regEmail || !data?.password) {
+      return {
+        status: 400,
+        data: { success: false, error: 'Email and password are required' },
+      };
+    }
+
+    const registeredUsers = getStoredRegisteredUsers();
+    const isExisting =
+      regEmail === 'demo@gymverse.com' ||
+      regEmail === 'admin@gymverse.com' ||
+      registeredUsers.some((u) => u.email.toLowerCase() === regEmail);
+
+    if (requestedRole === 'ADMIN') {
+      if (!data?.name) {
+        return {
+          status: 400,
+          data: { success: false, error: 'Name, email, and password are required' },
+        };
+      }
+      if (isExisting) {
+        return {
+          status: 409,
+          data: { success: false, error: 'Email already registered' },
+        };
+      }
+
+      const newAdmin = {
+        id: Math.floor(Math.random() * 9000) + 1000,
+        email: regEmail,
+        role: 'ADMIN',
+        name: String(data.name).trim(),
+        password: String(data.password),
+      };
+      saveStoredRegisteredUser(newAdmin);
+
+      return {
+        status: 201,
+        data: {
+          success: true,
+          message: 'Admin account created successfully! (Demo Mode)',
+          data: {
+            token: `jwt-token-${regEmail}-${Date.now()}`,
+            user: { id: newAdmin.id, email: newAdmin.email, role: 'ADMIN', name: newAdmin.name },
+          },
+        },
+      };
+    }
+
+    if (isExisting) {
+      return {
+        status: 409,
+        data: { success: false, error: 'Email already registered' },
+      };
+    }
+
     const newUser = {
       id: Math.floor(Math.random() * 9000) + 1000,
       email: regEmail,
@@ -365,6 +768,7 @@ export function getMockResponse(method: string, url: string, data?: any): any {
       firstName: data?.firstName || 'New',
       lastName: data?.lastName || 'Member',
       phone: data?.phone || '+91-9876543210',
+      password: String(data.password),
     };
     saveStoredRegisteredUser(newUser);
 
@@ -393,14 +797,60 @@ export function getMockResponse(method: string, url: string, data?: any): any {
 
   // Auth: Login
   if (cleanUrl === '/auth/login') {
-    const loginEmail = (data?.email || 'demo@gymverse.com').trim().toLowerCase();
-    const isAdmin = loginEmail.includes('admin');
+    const loginEmail = String(data?.email || '').trim().toLowerCase();
+    const password = String(data?.password || '');
+
+    if (!loginEmail || !password) {
+      return {
+        status: 400,
+        data: { success: false, error: 'Email and password are required' },
+      };
+    }
+
+    if (loginEmail === 'demo@gymverse.com') {
+      if (password !== 'member123') {
+        return { status: 401, data: { success: false, error: 'Invalid email or password' } };
+      }
+      return {
+        status: 200,
+        data: {
+          success: true,
+          data: {
+            token: `jwt-token-${loginEmail}-${Date.now()}`,
+            user: { id: 2, email: loginEmail, role: 'MEMBER' },
+            member: { id: 2, firstName: 'Demo', lastName: 'Member', phone: '+91-9876543210' },
+          },
+        },
+      };
+    }
+
+    if (loginEmail === 'admin@gymverse.com') {
+      if (password !== 'admin123') {
+        return { status: 401, data: { success: false, error: 'Invalid email or password' } };
+      }
+      return {
+        status: 200,
+        data: {
+          success: true,
+          data: {
+            token: `jwt-token-${loginEmail}-${Date.now()}`,
+            user: { id: 1, email: loginEmail, role: 'ADMIN' },
+          },
+        },
+      };
+    }
+
     const registeredUsers = getStoredRegisteredUsers();
     const foundUser = registeredUsers.find((u) => u.email.toLowerCase() === loginEmail);
 
-    const firstName = isAdmin ? 'Admin' : foundUser ? foundUser.firstName : loginEmail === 'demo@gymverse.com' ? 'Demo' : 'Member';
-    const lastName = isAdmin ? 'User' : foundUser ? foundUser.lastName : loginEmail === 'demo@gymverse.com' ? 'Member' : '';
-    const userId = isAdmin ? 1 : foundUser ? foundUser.id : loginEmail === 'demo@gymverse.com' ? 2 : Math.floor(Math.random() * 9000) + 1000;
+    if (!foundUser || (foundUser.password !== undefined && foundUser.password !== password)) {
+      return {
+        status: 401,
+        data: { success: false, error: 'Invalid email or password' },
+      };
+    }
+
+    const isAdmin = foundUser.role === 'ADMIN';
 
     return {
       status: 200,
@@ -409,17 +859,18 @@ export function getMockResponse(method: string, url: string, data?: any): any {
         data: {
           token: `jwt-token-${loginEmail}-${Date.now()}`,
           user: {
-            id: userId,
+            id: foundUser.id,
             email: loginEmail,
             role: isAdmin ? 'ADMIN' : 'MEMBER',
+            ...(foundUser.name ? { name: foundUser.name } : {}),
           },
           member: isAdmin
             ? undefined
             : {
-              id: userId,
-              firstName,
-              lastName,
-              phone: foundUser?.phone || '+91-9876543210',
+              id: foundUser.id,
+              firstName: foundUser.firstName || 'Member',
+              lastName: foundUser.lastName || '',
+              phone: foundUser.phone || '+91-9876543210',
             },
         },
       },
@@ -434,6 +885,7 @@ export function getMockResponse(method: string, url: string, data?: any): any {
     const completed = bookings.filter((b) => b.status === 'COMPLETED');
     const cancelled = bookings.filter((b) => b.status === 'CANCELLED');
     const userMem = getStoredMembership(activeEmail);
+    const benefitsSummary = getMockBenefitsSummary(activeEmail);
 
     return {
       status: 200,
@@ -448,6 +900,7 @@ export function getMockResponse(method: string, url: string, data?: any): any {
           workoutStreak: activeEmail === 'demo@gymverse.com' ? 4 : 0,
           totalXp: (confirmed.length + completed.length) * 50 + (activeEmail === 'demo@gymverse.com' ? 750 : 0),
           activeMembership: userMem && userMem.status === 'ACTIVE' ? userMem : null,
+          benefitsSummary,
         },
       },
     };
@@ -613,18 +1066,33 @@ export function getMockResponse(method: string, url: string, data?: any): any {
       status: 200,
       data: {
         success: true,
-        data: DEFAULT_SLOTS,
+        data: getMockSlotsForDate(data?.date, data?.sectionId),
+      },
+    };
+  }
+
+  // Benefits status (GET /bookings/benefits-status)
+  if (cleanUrl === '/bookings/benefits-status' && method.toUpperCase() === 'GET') {
+    const activeEmail = getActiveUserEmail();
+    return {
+      status: 200,
+      data: {
+        success: true,
+        data: getMockBenefitsSummary(activeEmail),
       },
     };
   }
 
   // Booking eligibility check
   if (cleanUrl.includes('/check-eligibility')) {
+    const activeEmail = getActiveUserEmail();
+    const slotId = Number(data?.slotId);
+    const validation = validateMockBooking(activeEmail, slotId);
     return {
       status: 200,
       data: {
         success: true,
-        data: { eligible: true },
+        data: validation,
       },
     };
   }
@@ -654,7 +1122,8 @@ export function getMockResponse(method: string, url: string, data?: any): any {
   // VALIDATE COUPON (POST /bookings/validate-coupon)
   if (cleanUrl === '/bookings/validate-coupon' && method.toUpperCase() === 'POST') {
     const codeClean = String(data?.code || '').trim().toUpperCase();
-    const coupon = MOCK_COUPONS.find((c) => c.code === codeClean);
+    const couponsList = getStoredCoupons();
+    const coupon = couponsList.find((c) => c.code === codeClean && c.active !== false);
     if (!coupon) {
       return {
         status: 400,
@@ -662,21 +1131,32 @@ export function getMockResponse(method: string, url: string, data?: any): any {
       };
     }
 
+    const activeEmail = getActiveUserEmail();
+    const memState = getMockActiveMembershipState(activeEmail);
     const slotPrice = 200;
     let trainerFee = 0;
+    let hasTrainer = false;
     if (data?.trainerId) {
-      const tr = MOCK_TRAINERS.find((t) => t.id === Number(data.trainerId));
-      if (tr) trainerFee = tr.pricePerSlot;
+      const tr = getStoredTrainers().find((t) => t.id === Number(data.trainerId));
+      if (tr) {
+        trainerFee = Number(tr.pricePerSlot);
+        hasTrainer = true;
+      }
     }
 
-    const subtotal = slotPrice + trainerFee;
-    let discount = 0;
-    if (coupon.discountType === 'PERCENT') {
-      discount = Math.round((subtotal * coupon.value) / 100);
-    } else {
-      discount = Math.min(subtotal, coupon.value);
-    }
-    const finalAmount = Math.max(0, subtotal - discount);
+    const usedFreeTrainerSessionsThisMonth =
+      memState.hasActiveMembership && hasTrainer ? getMockMonthlyFreeTrainerUsed(activeEmail) : 0;
+
+    const pricing = calculateSlotPricing({
+      baseSlotPrice: slotPrice,
+      trainerFee,
+      hasActiveMembership: memState.hasActiveMembership,
+      isExpired: memState.isExpired,
+      tier: memState.membership?.tier ?? null,
+      usedFreeTrainerSessionsThisMonth,
+      hasTrainerSelected: hasTrainer,
+      coupon: { discountType: coupon.discountType, value: Number(coupon.value) },
+    });
 
     return {
       status: 200,
@@ -686,9 +1166,13 @@ export function getMockResponse(method: string, url: string, data?: any): any {
           code: coupon.code,
           discountType: coupon.discountType,
           value: coupon.value,
-          subtotal,
-          discount,
-          finalAmount,
+          subtotal: pricing.amountBeforeCoupon,
+          discount: pricing.couponDiscount,
+          slotIncludedInMembership: pricing.slotIncludedInMembership,
+          slotPricePayable: pricing.slotPricePayable,
+          membershipTier: pricing.membershipTier,
+          freeTrainerSessionUsed: pricing.freeTrainerSessionUsed,
+          finalAmount: pricing.finalAmount,
         },
       },
     };
@@ -700,61 +1184,112 @@ export function getMockResponse(method: string, url: string, data?: any): any {
     const registeredUsers = getStoredRegisteredUsers();
     const matchedUser = registeredUsers.find((u) => u.email.toLowerCase() === activeEmail);
     const slotId = Number(data?.slotId) || 101;
-    const matchedSlot = DEFAULT_SLOTS.find((s) => s.id === slotId) || DEFAULT_SLOTS[0];
+
+    const validation = validateMockBooking(activeEmail, slotId);
+    if (!validation.eligible) {
+      return {
+        status: 422,
+        data: {
+          success: false,
+          error: validation.reason || 'Booking not allowed',
+          failedRule: validation.failedRule,
+          reason: validation.reason,
+        },
+      };
+    }
+
+    const matchedSlot = resolveMockSlotById(slotId) || resolveMockSlotById(101)!;
+    const memState = getMockActiveMembershipState(activeEmail);
 
     const slotPrice = 200;
     let trainerFee = 0;
     let selectedTrainer: any = matchedSlot.trainer;
+    let hasTrainerSelected = false;
 
     if (data?.trainerId) {
-      const tr = MOCK_TRAINERS.find((t) => t.id === Number(data.trainerId));
+      const tr = getStoredTrainers().find((t) => t.id === Number(data.trainerId));
       if (tr) {
-        trainerFee = tr.pricePerSlot;
-        selectedTrainer = { name: tr.name, specialty: tr.specialty };
+        trainerFee = Number(tr.pricePerSlot);
+        selectedTrainer = { id: tr.id, name: tr.name, specialty: tr.specialty };
+        hasTrainerSelected = true;
       }
     }
 
-    const subtotal = slotPrice + trainerFee;
-    let discount = 0;
-    let couponCode = null;
-
+    let couponObj: any = null;
     if (data?.couponCode) {
       const codeClean = String(data.couponCode).trim().toUpperCase();
-      const coupon = MOCK_COUPONS.find((c) => c.code === codeClean);
-      if (coupon) {
-        couponCode = coupon.code;
-        if (coupon.discountType === 'PERCENT') {
-          discount = Math.round((subtotal * coupon.value) / 100);
-        } else {
-          discount = Math.min(subtotal, coupon.value);
-        }
+      const foundCoupon = getStoredCoupons().find((c) => c.code === codeClean && c.active !== false);
+      if (!foundCoupon) {
+        return {
+          status: 400,
+          data: { success: false, error: 'Invalid, expired, or exhausted coupon code' },
+        };
       }
+      couponObj = foundCoupon;
     }
 
-    const finalAmount = Math.max(0, subtotal - discount);
+    const usedFreeTrainerSessionsThisMonth =
+      memState.hasActiveMembership && hasTrainerSelected ? getMockMonthlyFreeTrainerUsed(activeEmail) : 0;
+
+    const pricing = calculateSlotPricing({
+      baseSlotPrice: slotPrice,
+      trainerFee,
+      hasActiveMembership: memState.hasActiveMembership,
+      isExpired: memState.isExpired,
+      tier: memState.membership?.tier ?? null,
+      usedFreeTrainerSessionsThisMonth,
+      hasTrainerSelected,
+      coupon: couponObj ? { discountType: couponObj.discountType, value: Number(couponObj.value) } : null,
+    });
+
+    const finalAmount = pricing.finalAmount;
+    const isFreeMembershipBooking =
+      pricing.slotIncludedInMembership && pricing.effectiveTrainerFee === 0 && finalAmount === 0;
+    const methodUsed = isFreeMembershipBooking ? 'MEMBERSHIP' : data?.paymentMethod || 'UPI';
+
+    const noteParts: string[] = [];
+    if (pricing.slotIncludedInMembership && pricing.membershipTier) {
+      noteParts.push(`Included in ${pricing.membershipTier} membership`);
+    }
+    noteParts.push(`Section: ${matchedSlot.section.name}`);
+    if (pricing.freeTrainerSessionUsed) {
+      noteParts.push('Free trainer session used');
+    } else if (pricing.effectiveTrainerFee > 0 && selectedTrainer) {
+      noteParts.push(`Trainer fee: ${selectedTrainer.name}`);
+    }
+    const paymentNotes = noteParts.join(' | ');
+
     const txId = `TXN-${Date.now()}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
     const qrToken = `GYMVERSE-BK-${slotId}-${txId}`;
+    const bookingId = Math.floor(Math.random() * 90000) + 10000;
 
     const newBooking = {
-      id: Math.floor(Math.random() * 90000) + 10000,
+      id: bookingId,
       memberId: matchedUser?.id || (activeEmail === 'demo@gymverse.com' ? 1 : 99),
       userEmail: activeEmail,
+      trainerId: hasTrainerSelected ? Number(data.trainerId) : null,
+      freeTrainerSessionUsed: pricing.freeTrainerSessionUsed,
       status: 'CONFIRMED',
       bookedAt: new Date().toISOString(),
       qrToken,
       payment: {
         transactionId: txId,
-        amount: subtotal,
-        discount,
-        couponCode,
+        bookingId,
+        amount: pricing.grossAmount,
+        membershipDiscount: 0,
+        membershipTier: pricing.membershipTier,
+        freeTrainerSessionUsed: pricing.freeTrainerSessionUsed,
+        discount: pricing.couponDiscount,
+        couponCode: couponObj ? couponObj.code : null,
         finalAmount,
-        method: data?.paymentMethod || 'UPI',
+        method: methodUsed,
         status: 'PAID',
+        notes: paymentNotes,
         createdAt: new Date().toISOString(),
       },
       slot: {
         id: matchedSlot.id,
-        date: new Date().toISOString(),
+        date: matchedSlot.date,
         startTime: matchedSlot.startTime,
         endTime: matchedSlot.endTime,
         section: matchedSlot.section,
@@ -770,6 +1305,7 @@ export function getMockResponse(method: string, url: string, data?: any): any {
     // Save into payments list
     const newPayment = {
       id: Math.floor(Math.random() * 90000) + 10000,
+      bookingId,
       transactionId: txId,
       type: 'Slot Booking',
       member: {
@@ -778,12 +1314,16 @@ export function getMockResponse(method: string, url: string, data?: any): any {
         user: { email: activeEmail },
       },
       booking: { slot: { section: matchedSlot.section } },
-      amount: subtotal,
-      discount,
-      couponCode,
+      amount: pricing.grossAmount,
+      membershipDiscount: 0,
+      membershipTier: pricing.membershipTier,
+      freeTrainerSessionUsed: pricing.freeTrainerSessionUsed,
+      discount: pricing.couponDiscount,
+      couponCode: couponObj ? couponObj.code : null,
       finalAmount,
-      method: data?.paymentMethod || 'UPI',
+      method: methodUsed,
       status: 'PAID',
+      notes: paymentNotes,
       createdAt: new Date().toISOString(),
     };
     const paymentList = getStoredPayments();
@@ -794,10 +1334,11 @@ export function getMockResponse(method: string, url: string, data?: any): any {
       status: 201,
       data: {
         success: true,
-        message: 'Payment successful and slot booked!',
+        message: finalAmount === 0 ? 'Booking confirmed!' : 'Payment successful and slot booked!',
         data: {
           booking: newBooking,
           payment: newBooking.payment,
+          pricing,
           qrToken,
         },
       },
@@ -810,23 +1351,66 @@ export function getMockResponse(method: string, url: string, data?: any): any {
     const registeredUsers = getStoredRegisteredUsers();
     const matchedUser = registeredUsers.find((u) => u.email.toLowerCase() === activeEmail);
     const slotId = Number(data?.slotId) || 101;
-    const matchedSlot = DEFAULT_SLOTS.find((s) => s.id === slotId) || DEFAULT_SLOTS[0];
+
+    const validation = validateMockBooking(activeEmail, slotId);
+    if (!validation.eligible) {
+      return {
+        status: 422,
+        data: {
+          success: false,
+          error: validation.reason || 'Booking not allowed',
+          failedRule: validation.failedRule,
+          reason: validation.reason,
+        },
+      };
+    }
+
+    const matchedSlot = resolveMockSlotById(slotId) || resolveMockSlotById(101)!;
+    const memState = getMockActiveMembershipState(activeEmail);
+    const pricing = calculateSlotPricing({
+      baseSlotPrice: 200,
+      trainerFee: 0,
+      hasActiveMembership: memState.hasActiveMembership,
+      isExpired: memState.isExpired,
+      tier: memState.membership?.tier ?? null,
+      hasTrainerSelected: false,
+    });
+
     const txId = 'TXN-SLOT-' + Math.random().toString(36).substring(2, 9).toUpperCase();
-    const subtotal = 200;
-    const discount = 0;
-    const couponCode = null;
-    const finalAmount = 200;
+    const bookingId = Math.floor(Math.random() * 90000) + 10000;
+
+    const methodUsed = pricing.slotIncludedInMembership && pricing.finalAmount === 0
+      ? 'MEMBERSHIP'
+      : data?.paymentMethod || 'UPI';
+    const paymentNotes = pricing.membershipTier
+      ? `Included in ${pricing.membershipTier} membership | Section: ${matchedSlot.section.name}`
+      : `Section: ${matchedSlot.section.name}`;
 
     const newBooking = {
-      id: Math.floor(Math.random() * 90000) + 10000,
+      id: bookingId,
       memberId: matchedUser?.id || (activeEmail === 'demo@gymverse.com' ? 1 : 99),
       userEmail: activeEmail,
+      freeTrainerSessionUsed: false,
       status: 'CONFIRMED',
       bookedAt: new Date().toISOString(),
       qrToken: 'GYMVERSE-' + Math.random().toString(36).substring(2, 10).toUpperCase(),
+      payment: {
+        transactionId: txId,
+        bookingId,
+        amount: pricing.grossAmount,
+        membershipDiscount: 0,
+        membershipTier: pricing.membershipTier,
+        discount: 0,
+        couponCode: null,
+        finalAmount: pricing.finalAmount,
+        method: methodUsed,
+        status: 'PAID',
+        notes: paymentNotes,
+        createdAt: new Date().toISOString(),
+      },
       slot: {
         id: matchedSlot.id,
-        date: new Date().toISOString(),
+        date: matchedSlot.date,
         startTime: matchedSlot.startTime,
         endTime: matchedSlot.endTime,
         section: matchedSlot.section,
@@ -842,6 +1426,7 @@ export function getMockResponse(method: string, url: string, data?: any): any {
     // Save into payments list
     const newPayment = {
       id: Math.floor(Math.random() * 90000) + 10000,
+      bookingId,
       transactionId: txId,
       type: 'Slot Booking',
       member: {
@@ -850,12 +1435,16 @@ export function getMockResponse(method: string, url: string, data?: any): any {
         user: { email: activeEmail },
       },
       booking: { slot: { section: matchedSlot.section } },
-      amount: subtotal,
-      discount,
-      couponCode,
-      finalAmount,
-      method: data?.paymentMethod || 'UPI',
+      amount: pricing.grossAmount,
+      membershipDiscount: 0,
+      membershipTier: pricing.membershipTier,
+      freeTrainerSessionUsed: false,
+      discount: 0,
+      couponCode: null,
+      finalAmount: pricing.finalAmount,
+      method: methodUsed,
       status: 'PAID',
+      notes: paymentNotes,
       createdAt: new Date().toISOString(),
     };
     const paymentList = getStoredPayments();
@@ -904,7 +1493,7 @@ export function getMockResponse(method: string, url: string, data?: any): any {
 
     const cancelReason = data?.reason || 'Change of plans';
     const cancelNotes = data?.notes ? `${cancelReason} - ${data.notes}` : cancelReason;
-    const refundedAmount = Number(targetBooking.payment?.finalAmount || 200);
+    const refundedAmount = Number(targetBooking.payment?.finalAmount ?? 0);
 
     const updated = currentList.map((b) =>
       b.id === cancelId
@@ -913,48 +1502,59 @@ export function getMockResponse(method: string, url: string, data?: any): any {
           status: 'CANCELLED',
           cancelReason,
           notes: cancelNotes,
-          payment: b.payment ? { ...b.payment, status: 'REFUNDED' } : undefined,
+          payment: b.payment
+            ? {
+              ...b.payment,
+              status: refundedAmount > 0 ? 'REFUNDED' : b.payment.status,
+            }
+            : undefined,
         }
         : b
     );
     saveStoredBookings(updated, activeEmail);
 
-    // Update or insert refund in payments
-    const payments = getStoredPayments();
-    let matched = false;
-    const updatedPayments = payments.map((p) => {
-      if ((p.bookingId === cancelId || (p.type === 'Slot Booking' && p.status === 'PAID')) && !matched) {
-        matched = true;
-        return {
-          ...p,
-          status: 'REFUNDED',
-          notes: `${p.notes || ''} [REFUNDED: ${cancelReason}]`,
-        };
-      }
-      return p;
-    });
-
-    if (!matched) {
-      updatedPayments.unshift({
-        id: Math.floor(Math.random() * 90000) + 10000,
-        transactionId: `TXN-REF-${cancelId}`,
-        type: 'Slot Booking',
-        member: {
-          firstName: matchedUser?.firstName || (activeEmail === 'demo@gymverse.com' ? 'Demo' : 'Member'),
-          lastName: matchedUser?.lastName || (activeEmail === 'demo@gymverse.com' ? 'Member' : ''),
-          user: { email: activeEmail },
-        },
-        amount: refundedAmount,
-        discount: 0,
-        couponCode: null,
-        finalAmount: refundedAmount,
-        method: targetBooking.payment?.method || 'UPI',
-        status: 'REFUNDED',
-        createdAt: new Date().toISOString(),
-        notes: `Refunded: ${cancelReason}`,
+    // Update or insert refund in payments ONLY if money was actually paid (no refund for free membership bookings)
+    if (refundedAmount > 0) {
+      const payments = getStoredPayments();
+      let matched = false;
+      const targetTxnId = targetBooking.payment?.transactionId;
+      const updatedPayments = payments.map((p) => {
+        const isTarget =
+          p.bookingId === cancelId ||
+          (targetTxnId && p.transactionId === targetTxnId);
+        if (isTarget && !matched) {
+          matched = true;
+          return {
+            ...p,
+            status: 'REFUNDED',
+            notes: `${p.notes || ''} [REFUNDED: ${cancelReason}]`,
+          };
+        }
+        return p;
       });
+
+      if (!matched) {
+        updatedPayments.unshift({
+          id: Math.floor(Math.random() * 90000) + 10000,
+          transactionId: `TXN-REF-${cancelId}`,
+          type: 'Slot Booking',
+          member: {
+            firstName: matchedUser?.firstName || (activeEmail === 'demo@gymverse.com' ? 'Demo' : 'Member'),
+            lastName: matchedUser?.lastName || (activeEmail === 'demo@gymverse.com' ? 'Member' : ''),
+            user: { email: activeEmail },
+          },
+          amount: refundedAmount,
+          discount: 0,
+          couponCode: null,
+          finalAmount: refundedAmount,
+          method: targetBooking.payment?.method || 'UPI',
+          status: 'REFUNDED',
+          createdAt: new Date().toISOString(),
+          notes: `Refunded: ${cancelReason}`,
+        });
+      }
+      saveStoredPayments(updatedPayments);
     }
-    saveStoredPayments(updatedPayments);
 
     return {
       status: 200,
@@ -970,7 +1570,8 @@ export function getMockResponse(method: string, url: string, data?: any): any {
   // GET ALL BOOKINGS (GET /bookings)
   if (cleanUrl === '/bookings' && method.toUpperCase() === 'GET') {
     const activeEmail = getActiveUserEmail();
-    const isAdmin = activeEmail.includes('admin');
+    const matchedRegUser = getStoredRegisteredUsers().find((u) => u.email.toLowerCase() === activeEmail);
+    const isAdmin = matchedRegUser ? matchedRegUser.role === 'ADMIN' : activeEmail.includes('admin');
     if (isAdmin) {
       // Admin sees bookings across all users
       const allUserBookings = getStoredUserBookings();
@@ -999,7 +1600,9 @@ export function getMockResponse(method: string, url: string, data?: any): any {
   // Admin Payments Summary
   if (cleanUrl === '/admin/payments/summary' && method.toUpperCase() === 'GET') {
     const payments = getStoredPayments();
-    const paidList = payments.filter((p) => p.status === 'PAID' || p.status === 'COMPLETED');
+    const paidList = payments.filter(
+      (p) => (p.status === 'PAID' || p.status === 'COMPLETED') && p.method !== 'MEMBERSHIP' && Number(p.finalAmount ?? 0) > 0
+    );
     const today = new Date();
     today.setHours(0, 0, 0, 0);
 
@@ -1008,9 +1611,11 @@ export function getMockResponse(method: string, url: string, data?: any): any {
       .filter((p) => new Date(p.createdAt) >= today)
       .reduce((acc, p) => acc + (Number(p.finalAmount) || 0), 0);
     const refunds = payments
-      .filter((p) => p.status === 'REFUNDED')
+      .filter((p) => p.status === 'REFUNDED' && p.method !== 'MEMBERSHIP' && Number(p.finalAmount ?? 0) > 0)
       .reduce((acc, p) => acc + (Number(p.finalAmount) || 0), 0);
-    const paidMemberships = paidList.filter((p) => p.type === 'Membership Plan' || p.membership).length;
+    const paidMemberships = payments.filter(
+      (p) => (p.status === 'PAID' || p.status === 'COMPLETED') && (p.type === 'Membership Plan' || p.membership)
+    ).length;
 
     return {
       status: 200,
@@ -1133,10 +1738,10 @@ export function getMockResponse(method: string, url: string, data?: any): any {
     const cancelledCount = bookings.filter((b) => b.status === 'CANCELLED').length;
     const payments = getStoredPayments();
     const paidRevenue = payments
-      .filter((p) => p.status === 'PAID' || p.status === 'COMPLETED')
+      .filter((p) => (p.status === 'PAID' || p.status === 'COMPLETED') && p.method !== 'MEMBERSHIP' && Number(p.finalAmount ?? 0) > 0)
       .reduce((acc, p) => acc + (Number(p.finalAmount) || 0), 0);
     const refundsTotal = payments
-      .filter((p) => p.status === 'REFUNDED')
+      .filter((p) => p.status === 'REFUNDED' && p.method !== 'MEMBERSHIP' && Number(p.finalAmount ?? 0) > 0)
       .reduce((acc, p) => acc + (Number(p.finalAmount) || 0), 0);
 
     return {
@@ -1162,129 +1767,140 @@ export function getMockResponse(method: string, url: string, data?: any): any {
     };
   }
 
+  if (cleanUrl.startsWith('/admin/rules/') && method.toUpperCase() === 'PUT') {
+    const id = parseInt(cleanUrl.split('/')[3] || '0');
+    const current = getStoredRules();
+    const updated = current.map((r) =>
+      r.id === id
+        ? {
+          ...r,
+          ...(data?.ruleValue !== undefined ? { ruleValue: String(data.ruleValue) } : {}),
+          ...(data?.isActive !== undefined ? { isActive: Boolean(data.isActive) } : {}),
+        }
+        : r
+    );
+    saveStoredRules(updated);
+    return { status: 200, data: { success: true, message: 'Rule updated successfully' } };
+  }
+
   if (cleanUrl.includes('/admin/rules')) {
     return {
       status: 200,
       data: {
         success: true,
+        data: getStoredRules(),
+      },
+    };
+  }
+
+  if (cleanUrl.includes('/members')) {
+    const demoMem = getStoredMembership('demo@gymverse.com');
+    const userMembershipsMap = getStoredUserMemberships();
+    const registeredUsers = getStoredRegisteredUsers();
+
+    const membersList: any[] = [
+      {
+        id: 1,
+        firstName: 'Demo',
+        lastName: 'Member',
+        user: { email: 'demo@gymverse.com' },
+        memberships: demoMem ? [demoMem] : [],
+        lastPayment: demoMem?.payment
+          ? {
+            amount: demoMem.payment.finalAmount,
+            method: demoMem.payment.method,
+            status: demoMem.payment.status,
+            date: demoMem.payment.createdAt,
+            transactionId: demoMem.payment.transactionId,
+          }
+          : {
+            amount: 2999,
+            method: 'UPI',
+            status: 'PAID',
+            date: demoMem?.startDate || new Date().toISOString(),
+            transactionId: 'TXN-MEM-INIT-101',
+          },
+      },
+      {
+        id: 2,
+        firstName: 'Pooja',
+        lastName: 'Patel',
+        user: { email: 'pooja@example.com' },
+        memberships: [{ tier: 'STANDARD', endDate: new Date(Date.now() + 45 * 86400000).toISOString(), payment: { status: 'PAID', finalAmount: 1999, method: 'UPI' } }],
+        lastPayment: {
+          amount: 1999,
+          method: 'UPI',
+          status: 'PAID',
+          date: new Date(Date.now() - 15 * 86400000).toISOString(),
+          transactionId: 'TXN-MEM-4091',
+        },
+      },
+      {
+        id: 3,
+        firstName: 'Rahul',
+        lastName: 'Verma',
+        user: { email: 'rahul@example.com' },
+        memberships: [{ tier: 'VIP', endDate: new Date(Date.now() + 180 * 86400000).toISOString(), payment: { status: 'PAID', finalAmount: 4999, method: 'CARD' } }],
+        lastPayment: {
+          amount: 4999,
+          method: 'CARD',
+          status: 'PAID',
+          date: new Date(Date.now() - 30 * 86400000).toISOString(),
+          transactionId: 'TXN-MEM-7411-DEMO',
+        },
+      },
+    ];
+
+    // Append any newly registered users with their actual per-user membership
+    registeredUsers.forEach((ru) => {
+      if (ru.email.toLowerCase() !== 'demo@gymverse.com') {
+        const uMem = userMembershipsMap[ru.email.toLowerCase()] || null;
+        membersList.push({
+          id: ru.id,
+          firstName: ru.firstName,
+          lastName: ru.lastName,
+          user: { email: ru.email },
+          memberships: uMem && uMem.status === 'ACTIVE' ? [uMem] : [],
+          lastPayment: uMem?.payment
+            ? {
+              amount: uMem.payment.finalAmount,
+              method: uMem.payment.method,
+              status: uMem.payment.status,
+              date: uMem.payment.createdAt,
+              transactionId: uMem.payment.transactionId,
+            }
+            : null,
+        });
+      }
+    });
+
+    return {
+      status: 200,
+      data: {
+        success: true,
+        data: membersList,
+      },
+    };
+  }
+
+  // Achievements
+  if (cleanUrl.includes('/achievements')) {
+    return {
+      status: 200,
+      data: {
+        success: true,
         data: [
-          { id: 1, ruleKey: 'MAX_BOOKINGS_PER_DAY', ruleValue: '3', description: 'Maximum slots per day', isActive: true },
-          { id: 2, ruleKey: 'MAX_BOOKINGS_PER_WEEK', ruleValue: '10', description: 'Weekly limit for members', isActive: true },
-          { id: 3, ruleKey: 'BOOKING_ADVANCE_DAYS', ruleValue: '7', description: 'Days in advance booking allowed', isActive: true },
-          { id: 4, ruleKey: 'MAX_OUTSTANDING_DUES', ruleValue: '0', description: 'Max allowed dues to book', isActive: true },
+          { id: 1, achievement: { name: 'First Step', icon: '🥾', description: 'Complete your first gym booking', xpReward: 50 } },
+          { id: 2, achievement: { name: 'Iron Will', icon: '🏋️', description: 'Complete 10 strength sessions', xpReward: 200 } },
+          { id: 3, achievement: { name: 'Week Warrior', icon: '⚔️', description: 'Book slots 7 consecutive days', xpReward: 500 } },
         ],
       },
     };
   }
 
-if (cleanUrl.includes('/members')) {
-  const demoMem = getStoredMembership('demo@gymverse.com');
-  const userMembershipsMap = getStoredUserMemberships();
-  const registeredUsers = getStoredRegisteredUsers();
-
-  const membersList: any[] = [
-    {
-      id: 1,
-      firstName: 'Demo',
-      lastName: 'Member',
-      user: { email: 'demo@gymverse.com' },
-      memberships: demoMem ? [demoMem] : [],
-      lastPayment: demoMem?.payment
-        ? {
-          amount: demoMem.payment.finalAmount,
-          method: demoMem.payment.method,
-          status: demoMem.payment.status,
-          date: demoMem.payment.createdAt,
-          transactionId: demoMem.payment.transactionId,
-        }
-        : {
-          amount: 2999,
-          method: 'UPI',
-          status: 'PAID',
-          date: demoMem?.startDate || new Date().toISOString(),
-          transactionId: 'TXN-MEM-INIT-101',
-        },
-    },
-    {
-      id: 2,
-      firstName: 'Pooja',
-      lastName: 'Patel',
-      user: { email: 'pooja@example.com' },
-      memberships: [{ tier: 'STANDARD', endDate: new Date(Date.now() + 45 * 86400000).toISOString(), payment: { status: 'PAID', finalAmount: 1999, method: 'UPI' } }],
-      lastPayment: {
-        amount: 1999,
-        method: 'UPI',
-        status: 'PAID',
-        date: new Date(Date.now() - 15 * 86400000).toISOString(),
-        transactionId: 'TXN-MEM-4091',
-      },
-    },
-    {
-      id: 3,
-      firstName: 'Rahul',
-      lastName: 'Verma',
-      user: { email: 'rahul@example.com' },
-      memberships: [{ tier: 'VIP', endDate: new Date(Date.now() + 180 * 86400000).toISOString(), payment: { status: 'PAID', finalAmount: 4999, method: 'CARD' } }],
-      lastPayment: {
-        amount: 4999,
-        method: 'CARD',
-        status: 'PAID',
-        date: new Date(Date.now() - 30 * 86400000).toISOString(),
-        transactionId: 'TXN-MEM-7411-DEMO',
-      },
-    },
-  ];
-
-  // Append any newly registered users with their actual per-user membership
-  registeredUsers.forEach((ru) => {
-    if (ru.email.toLowerCase() !== 'demo@gymverse.com') {
-      const uMem = userMembershipsMap[ru.email.toLowerCase()] || null;
-      membersList.push({
-        id: ru.id,
-        firstName: ru.firstName,
-        lastName: ru.lastName,
-        user: { email: ru.email },
-        memberships: uMem && uMem.status === 'ACTIVE' ? [uMem] : [],
-        lastPayment: uMem?.payment
-          ? {
-            amount: uMem.payment.finalAmount,
-            method: uMem.payment.method,
-            status: uMem.payment.status,
-            date: uMem.payment.createdAt,
-            transactionId: uMem.payment.transactionId,
-          }
-          : null,
-      });
-    }
-  });
-
+  // Default fallback
   return {
     status: 200,
-    data: {
-      success: true,
-      data: membersList,
-    },
+    data: { success: true, message: 'OK (Demo Mode)' },
   };
-}
-
-// Achievements
-if (cleanUrl.includes('/achievements')) {
-  return {
-    status: 200,
-    data: {
-      success: true,
-      data: [
-        { id: 1, achievement: { name: 'First Step', icon: '🥾', description: 'Complete your first gym booking', xpReward: 50 } },
-        { id: 2, achievement: { name: 'Iron Will', icon: '🏋️', description: 'Complete 10 strength sessions', xpReward: 200 } },
-        { id: 3, achievement: { name: 'Week Warrior', icon: '⚔️', description: 'Book slots 7 consecutive days', xpReward: 500 } },
-      ],
-    },
-  };
-}
-
-// Default fallback
-return {
-  status: 200,
-  data: { success: true, message: 'OK (Demo Mode)' },
-};
 }

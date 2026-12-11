@@ -1,5 +1,4 @@
 import { Router } from 'express';
-import { getDashboardStats, getRules, updateRule, getTrainers } from './admin.controller';
 import {
   getDashboardStats,
   getRules,
@@ -15,7 +14,7 @@ import {
 } from './admin.controller';
 import { authenticate, requireAdmin } from '../../middleware/auth.middleware';
 
-const router = Router();
+const router: Router = Router();
 router.use(authenticate, requireAdmin);
 
 router.get('/dashboard', getDashboardStats);

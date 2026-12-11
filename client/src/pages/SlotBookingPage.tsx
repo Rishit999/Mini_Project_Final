@@ -20,28 +20,37 @@ import {
   Smartphone,
   Building,
 } from 'lucide-react';
-import { format, addDays, startOfDay } from 'date-fns';
+import { format, addDays, startOfDay, startOfMonth, endOfMonth, startOfWeek, endOfWeek } from 'date-fns';
 import Navbar from '../components/layout/Navbar';
 import { slotApi, bookingApi } from '../api/booking.api';
-import { gymApi } from '../api/gym.api';
+import { gymApi, membershipApi } from '../api/gym.api';
 import { useAuthStore } from '../stores/authStore';
 import { QRCodeSVG } from 'qrcode.react';
 import toast from 'react-hot-toast';
+import {
+  calculateSlotPricing,
+  formatSlotBenefitSummary,
+  formatWeeklyAllowanceLine,
+  getMembershipBenefits,
+  isFreeTrainerCovered,
+  isZoneAllowedForTier,
+  normalizeTier,
+} from '../../../shared/src/membershipBenefits';
 
 const INITIAL_SECTIONS = [
-  { id: 1, name: 'Cardio Zone', color: '#F0323C', capacity: 30, currentOccupancy: 14 },
-  { id: 2, name: 'Weight Training', color: '#F0323C', capacity: 25, currentOccupancy: 19 },
-  { id: 3, name: 'Yoga Studio', color: '#F0323C', capacity: 20, currentOccupancy: 8 },
-  { id: 4, name: 'Personal Training', color: '#F0323C', capacity: 10, currentOccupancy: 4 },
+  { id: 1, name: 'Cardio Zone', type: 'CARDIO', color: '#F0323C', capacity: 30, currentOccupancy: 14 },
+  { id: 2, name: 'Weight Training', type: 'WEIGHTS', color: '#F0323C', capacity: 25, currentOccupancy: 19 },
+  { id: 3, name: 'Yoga Studio', type: 'YOGA', color: '#F0323C', capacity: 20, currentOccupancy: 8 },
+  { id: 4, name: 'Personal Training', type: 'PERSONAL_TRAINING', color: '#F0323C', capacity: 10, currentOccupancy: 4 },
 ];
 
 const INITIAL_SLOTS = [
-  { id: 101, sectionId: 2, startTime: '06:00', endTime: '07:00', capacity: 25, bookedCount: 12, status: 'AVAILABLE', section: { id: 2, name: 'Weight Training' }, trainer: { name: 'Arjun Sharma' } },
-  { id: 102, sectionId: 1, startTime: '07:30', endTime: '08:30', capacity: 30, bookedCount: 20, status: 'AVAILABLE', section: { id: 1, name: 'Cardio Zone' }, trainer: { name: 'Ravi Kumar' } },
-  { id: 103, sectionId: 3, startTime: '09:00', endTime: '10:00', capacity: 20, bookedCount: 8, status: 'AVAILABLE', section: { id: 3, name: 'Yoga Studio' }, trainer: { name: 'Priya Nair' } },
-  { id: 104, sectionId: 4, startTime: '17:00', endTime: '18:00', capacity: 10, bookedCount: 4, status: 'AVAILABLE', section: { id: 4, name: 'Personal Training' }, trainer: { name: 'Meera Pillai' } },
-  { id: 105, sectionId: 2, startTime: '18:30', endTime: '19:30', capacity: 25, bookedCount: 25, status: 'FULL', section: { id: 2, name: 'Weight Training' }, trainer: { name: 'Arjun Sharma' } },
-  { id: 106, sectionId: 1, startTime: '20:00', endTime: '21:00', capacity: 30, bookedCount: 11, status: 'AVAILABLE', section: { id: 1, name: 'Cardio Zone' }, trainer: { name: 'Ravi Kumar' } },
+  { id: 101, sectionId: 2, startTime: '06:00', endTime: '07:00', capacity: 25, bookedCount: 12, status: 'AVAILABLE', section: { id: 2, name: 'Weight Training', type: 'WEIGHTS' }, trainer: { name: 'Arjun Sharma' } },
+  { id: 102, sectionId: 1, startTime: '07:30', endTime: '08:30', capacity: 30, bookedCount: 20, status: 'AVAILABLE', section: { id: 1, name: 'Cardio Zone', type: 'CARDIO' }, trainer: { name: 'Ravi Kumar' } },
+  { id: 103, sectionId: 3, startTime: '09:00', endTime: '10:00', capacity: 20, bookedCount: 8, status: 'AVAILABLE', section: { id: 3, name: 'Yoga Studio', type: 'YOGA' }, trainer: { name: 'Priya Nair' } },
+  { id: 104, sectionId: 4, startTime: '17:00', endTime: '18:00', capacity: 10, bookedCount: 4, status: 'AVAILABLE', section: { id: 4, name: 'Personal Training', type: 'PERSONAL_TRAINING' }, trainer: { name: 'Meera Pillai' } },
+  { id: 105, sectionId: 2, startTime: '18:30', endTime: '19:30', capacity: 25, bookedCount: 25, status: 'FULL', section: { id: 2, name: 'Weight Training', type: 'WEIGHTS' }, trainer: { name: 'Arjun Sharma' } },
+  { id: 106, sectionId: 1, startTime: '20:00', endTime: '21:00', capacity: 30, bookedCount: 11, status: 'AVAILABLE', section: { id: 1, name: 'Cardio Zone', type: 'CARDIO' }, trainer: { name: 'Ravi Kumar' } },
 ];
 
 const DEFAULT_TRAINERS = [
@@ -59,13 +68,16 @@ const AVAILABLE_COUPONS = [
 
 export default function SlotBookingPage() {
   const navigate = useNavigate();
-  const { user } = useAuthStore();
+  const { user, activeMembership, setActiveMembership } = useAuthStore();
   const [sections, setSections] = useState<any[]>(INITIAL_SECTIONS);
   const [selectedSection, setSelectedSection] = useState<number | null>(null);
   const [selectedDate, setSelectedDate] = useState(startOfDay(new Date()));
   const [slots, setSlots] = useState<any[]>(INITIAL_SLOTS);
   const [selectedSlot, setSelectedSlot] = useState<number | null>(null);
   const [eligibility, setEligibility] = useState<any>(null);
+  const [benefitsStatus, setBenefitsStatus] = useState<any>(null);
+  const [liveMembership, setLiveMembership] = useState<any | null>(null);
+  const [fallbackBookings, setFallbackBookings] = useState<any[]>([]);
 
   // Checkout modal states
   const [showCheckout, setShowCheckout] = useState(false);
@@ -80,6 +92,29 @@ export default function SlotBookingPage() {
   const [isProcessing, setIsProcessing] = useState(false);
   const [checkoutSuccess, setCheckoutSuccess] = useState<any | null>(null);
 
+  const refreshBenefitsStatus = () => {
+    membershipApi.getMemberships().then((res) => {
+      const active = res.data?.data?.find((m: any) => String(m.status).toUpperCase() === 'ACTIVE') || null;
+      setLiveMembership(active);
+      if (active) {
+        setActiveMembership(active);
+      }
+    }).catch(() => {});
+
+    bookingApi.getBenefitsStatus().then((res) => {
+      if (res.data?.data) {
+        setBenefitsStatus(res.data.data);
+      }
+    }).catch(() => {
+      setBenefitsStatus(null);
+      bookingApi.getBookings().then((res) => {
+        if (Array.isArray(res.data?.data)) {
+          setFallbackBookings(res.data.data);
+        }
+      }).catch(() => {});
+    });
+  };
+
   useEffect(() => {
     gymApi.getSections().then((res) => {
       if (res.data?.data && res.data.data.length > 0) {
@@ -92,7 +127,9 @@ export default function SlotBookingPage() {
         setTrainers(res.data.data);
       }
     }).catch(() => {});
-  }, []);
+
+    refreshBenefitsStatus();
+  }, [user?.email]);
 
   useEffect(() => {
     setSelectedSlot(null);
@@ -126,27 +163,168 @@ export default function SlotBookingPage() {
     return slots.find((s) => s.id === selectedSlot) || null;
   }, [slots, selectedSlot]);
 
-  // Pricing calculations
+  // Active plan benefits (never let benefitsStatus=false override a valid activeMembership; compute expiry from endDate)
+  const effectiveMembership = useMemo(() => {
+    return liveMembership ?? activeMembership ?? null;
+  }, [liveMembership, activeMembership]);
+
+  const storeHasActive = useMemo(() => {
+    return Boolean(effectiveMembership && String(effectiveMembership.status).toUpperCase() === 'ACTIVE');
+  }, [effectiveMembership]);
+
+  const storeIsExpired = useMemo(() => {
+    if (!effectiveMembership?.endDate) return false;
+    const endDate = new Date(effectiveMembership.endDate);
+    if (Number.isNaN(endDate.getTime())) return false;
+    return endDate < startOfDay(new Date());
+  }, [effectiveMembership]);
+
+  const storeTier = useMemo(() => {
+    return storeHasActive ? normalizeTier(effectiveMembership?.tier) : null;
+  }, [storeHasActive, effectiveMembership]);
+
+  const useBenefitsFromStatus = Boolean(
+    benefitsStatus?.hasActiveMembership && normalizeTier(benefitsStatus.tier)
+  );
+
+  const activeTier = useMemo(() => {
+    if (useBenefitsFromStatus) {
+      return normalizeTier(benefitsStatus.tier);
+    }
+    if (storeHasActive && !storeIsExpired && storeTier) {
+      return storeTier;
+    }
+    return benefitsStatus ? normalizeTier(benefitsStatus.tier) ?? storeTier : storeTier;
+  }, [useBenefitsFromStatus, benefitsStatus, storeHasActive, storeIsExpired, storeTier]);
+
+  const hasActiveMembership = useMemo(() => {
+    if (useBenefitsFromStatus) return true;
+    if (storeHasActive && !storeIsExpired && storeTier) return true;
+    return Boolean(storeHasActive);
+  }, [useBenefitsFromStatus, storeHasActive, storeIsExpired, storeTier]);
+
+  const isMembershipExpired = useMemo(() => {
+    if (useBenefitsFromStatus) {
+      return Boolean(benefitsStatus.isExpired);
+    }
+    if (effectiveMembership?.endDate) {
+      return storeIsExpired;
+    }
+    return Boolean(benefitsStatus?.isExpired);
+  }, [useBenefitsFromStatus, benefitsStatus, effectiveMembership, storeIsExpired]);
+
+  const usedFreeTrainerThisMonth = useMemo(() => {
+    if (useBenefitsFromStatus) {
+      return Number(benefitsStatus.freeTrainerUsedThisMonth ?? 0);
+    }
+    const now = new Date();
+    const monthStart = startOfMonth(now);
+    const monthEnd = endOfMonth(now);
+    return fallbackBookings.filter((b) => {
+      const status = String(b?.status || '').toUpperCase();
+      if (status !== 'CONFIRMED' && status !== 'PENDING' && status !== 'COMPLETED') return false;
+      if (!b?.freeTrainerSessionUsed) return false;
+      const d = b?.bookedAt ? new Date(b.bookedAt) : now;
+      return d >= monthStart && d <= monthEnd;
+    }).length;
+  }, [useBenefitsFromStatus, benefitsStatus, fallbackBookings]);
+
+  const effectiveAdvanceDays = useMemo(() => {
+    if (useBenefitsFromStatus && benefitsStatus?.effectiveAdvanceDays) {
+      return Number(benefitsStatus.effectiveAdvanceDays);
+    }
+    return getMembershipBenefits(activeTier)?.advanceBookingDays ?? 7;
+  }, [useBenefitsFromStatus, benefitsStatus, activeTier]);
+
+  const weeklyPlanLimit = useMemo(() => {
+    if (useBenefitsFromStatus && benefitsStatus?.weeklyBookingsLimit !== undefined) {
+      return benefitsStatus.weeklyBookingsLimit;
+    }
+    return getMembershipBenefits(activeTier)?.includedBookingsPerWeek ?? 0;
+  }, [useBenefitsFromStatus, benefitsStatus, activeTier]);
+
+  const weeklyBookingsUsed = useMemo(() => {
+    if (useBenefitsFromStatus && benefitsStatus?.weeklyBookingsUsed !== undefined) {
+      return Number(benefitsStatus.weeklyBookingsUsed);
+    }
+    const now = new Date();
+    const wStart = startOfWeek(now, { weekStartsOn: 1 });
+    const wEnd = endOfWeek(now, { weekStartsOn: 1 });
+    return fallbackBookings.filter((b) => {
+      const status = String(b?.status || '').toUpperCase();
+      if (status !== 'CONFIRMED' && status !== 'PENDING' && status !== 'COMPLETED') return false;
+      const d = b?.slot?.date ? new Date(b.slot.date) : b?.bookedAt ? new Date(b.bookedAt) : now;
+      return d >= wStart && d <= wEnd;
+    }).length;
+  }, [useBenefitsFromStatus, benefitsStatus, fallbackBookings]);
+
+  const weeklyBookingsRemaining = useMemo(() => {
+    if (weeklyPlanLimit === 'unlimited') return 'unlimited' as const;
+    return Math.max(0, Number(weeklyPlanLimit || 0) - weeklyBookingsUsed);
+  }, [weeklyPlanLimit, weeklyBookingsUsed]);
+
+  const weeklyAllowanceLine = useMemo(() => {
+    if (!hasActiveMembership || isMembershipExpired || !activeTier) return null;
+    return formatWeeklyAllowanceLine(activeTier, weeklyBookingsRemaining, weeklyPlanLimit);
+  }, [hasActiveMembership, isMembershipExpired, activeTier, weeklyBookingsRemaining, weeklyPlanLimit]);
+
+  const trainerCoverage = useMemo(() => {
+    return isFreeTrainerCovered({
+      hasActiveMembership,
+      isExpired: isMembershipExpired,
+      tier: activeTier,
+      usedFreeSessionsThisMonth: usedFreeTrainerThisMonth,
+    });
+  }, [hasActiveMembership, isMembershipExpired, activeTier, usedFreeTrainerThisMonth]);
+
+  const isFreeTrainerYes = trainerCoverage.covered;
+  const freeTrainerYesDetail =
+    trainerCoverage.limit === 'unlimited'
+      ? 'Yes (unlimited)'
+      : `Yes (${trainerCoverage.remaining} of ${trainerCoverage.limit} left this month)`;
+
+  const benefitLine = useMemo(
+    () => formatSlotBenefitSummary(hasActiveMembership && !isMembershipExpired ? activeTier : null, effectiveAdvanceDays),
+    [hasActiveMembership, isMembershipExpired, activeTier, effectiveAdvanceDays]
+  );
+
+  // Pricing calculations (matches server & mockData)
   const selectedTrainer = useMemo(() => {
     return trainers.find((t) => t.id === selectedTrainerId) || null;
   }, [trainers, selectedTrainerId]);
 
   const baseSlotPrice = 200;
   const trainerFee = selectedTrainer ? Number(selectedTrainer.pricePerSlot || 0) : 0;
-  const subtotal = baseSlotPrice + trainerFee;
 
-  const discountAmount = useMemo(() => {
-    if (!appliedCoupon) return 0;
-    if (appliedCoupon.discountType === 'PERCENT') {
-      return Math.round((subtotal * Number(appliedCoupon.value)) / 100);
-    }
-    return Math.min(subtotal, Number(appliedCoupon.value));
-  }, [appliedCoupon, subtotal]);
+  const pricing = useMemo(() => {
+    return calculateSlotPricing({
+      baseSlotPrice,
+      trainerFee,
+      hasActiveMembership,
+      isExpired: isMembershipExpired,
+      tier: activeTier,
+      usedFreeTrainerSessionsThisMonth: usedFreeTrainerThisMonth,
+      hasTrainerSelected: Boolean(selectedTrainer),
+      coupon: appliedCoupon
+        ? { discountType: appliedCoupon.discountType, value: Number(appliedCoupon.value) }
+        : null,
+    });
+  }, [
+    baseSlotPrice,
+    trainerFee,
+    hasActiveMembership,
+    isMembershipExpired,
+    activeTier,
+    usedFreeTrainerThisMonth,
+    selectedTrainer,
+    appliedCoupon,
+  ]);
 
-  const finalPayable = Math.max(0, subtotal - discountAmount);
+  const discountAmount = pricing.couponDiscount;
+  const finalPayable = pricing.finalAmount;
 
   // Apply Coupon
-  const handleApplyCoupon = async (codeToApply?: string) => {
+  const handleApplyCoupon = async (codeToApply?: string, overrideTrainerId?: number | null) => {
     const code = (codeToApply || couponCode).trim().toUpperCase();
     if (!code) return;
     if (!selectedSlot) return;
@@ -158,7 +336,7 @@ export default function SlotBookingPage() {
       const res = await bookingApi.validateCoupon({
         code,
         slotId: selectedSlot,
-        trainerId: selectedTrainerId,
+        trainerId: overrideTrainerId !== undefined ? overrideTrainerId : selectedTrainerId,
       });
 
       if (res.data?.data) {
@@ -182,32 +360,39 @@ export default function SlotBookingPage() {
     setCouponError(null);
   };
 
-  // Execute Payment & Booking
+  // Execute Payment & Booking (can be triggered directly for free covered bookings or from Checkout Modal)
   const handlePay = async () => {
     if (!selectedSlot) return;
 
     setIsProcessing(true);
     try {
-      // Simulate real-time payment gateway latency
-      await new Promise((r) => setTimeout(r, 1200));
+      // Simulate brief gateway confirmation latency when payment is needed
+      if (finalPayable > 0) {
+        await new Promise((r) => setTimeout(r, 800));
+      }
+
+      const isFreeMembership =
+        pricing.slotIncludedInMembership && pricing.effectiveTrainerFee === 0 && finalPayable === 0;
 
       const res = await bookingApi.checkout({
         slotId: selectedSlot,
         trainerId: selectedTrainerId,
-        couponCode: appliedCoupon?.code,
-        paymentMethod,
+        couponCode: finalPayable > 0 ? appliedCoupon?.code : undefined,
+        paymentMethod: isFreeMembership ? 'MEMBERSHIP' : paymentMethod,
       });
 
       const responseData = res.data?.data;
       setCheckoutSuccess(responseData);
-      toast.success('Payment verified & slot booked! 🎉');
+      setShowCheckout(true);
+      toast.success(finalPayable === 0 ? 'Booking confirmed!' : 'Payment verified & slot booked!');
 
-      // Update local slot capacity
+      // Update local slot capacity & refresh remaining benefits
       setSlots((prev) =>
         prev.map((s) => (s.id === selectedSlot ? { ...s, bookedCount: s.bookedCount + 1 } : s))
       );
+      refreshBenefitsStatus();
     } catch (err: any) {
-      const msg = err.response?.data?.error || err.response?.data?.reason || 'Payment failed. Please try again.';
+      const msg = err.response?.data?.error || err.response?.data?.reason || 'Booking failed. Please try again.';
       toast.error(msg);
     } finally {
       setIsProcessing(false);
@@ -224,8 +409,11 @@ export default function SlotBookingPage() {
     setSelectedTrainerId(null);
   };
 
-  // Date navigation
-  const dates = Array.from({ length: 7 }, (_, i) => addDays(startOfDay(new Date()), i));
+  // Date navigation (respects plan advanceBookingDays)
+  const dates = useMemo(
+    () => Array.from({ length: Math.max(1, effectiveAdvanceDays) }, (_, i) => addDays(startOfDay(new Date()), i)),
+    [effectiveAdvanceDays]
+  );
 
   return (
     <div className="min-h-screen bg-[#101113] text-[#F5F5F5]">
@@ -255,27 +443,48 @@ export default function SlotBookingPage() {
                 >
                   All Sections
                 </button>
-                {sections.map((s) => (
-                  <button
-                    key={s.id}
-                    onClick={() => setSelectedSection(s.id)}
-                    className={`w-full py-2.5 px-3.5 rounded-lg text-sm text-left transition-all border flex items-center gap-2 font-medium ${
-                      selectedSection === s.id
-                        ? 'border-[#F0323C] bg-[#F0323C] text-white shadow-sm'
-                        : 'border-[#2A2C30] bg-[#101113] text-[#A3A6AB] hover:text-white hover:border-[#F0323C]/40'
-                    }`}
-                  >
-                    <span>{s.name}</span>
-                    <span className="ml-auto text-xs opacity-75">{s.capacity - s.currentOccupancy} free</span>
-                  </button>
-                ))}
+                {sections.map((s) => {
+                  const zoneAllowed = !hasActiveMembership || isMembershipExpired || isZoneAllowedForTier(activeTier, s);
+                  return (
+                    <button
+                      key={s.id}
+                      onClick={() => zoneAllowed && setSelectedSection(s.id)}
+                      disabled={!zoneAllowed}
+                      className={`w-full py-2.5 px-3.5 rounded-lg text-sm text-left transition-all border font-medium ${
+                        !zoneAllowed
+                          ? 'border-[#2A2C30] bg-[#101113]/50 text-[#A3A6AB]/50 opacity-50 cursor-not-allowed'
+                          : selectedSection === s.id
+                          ? 'border-[#F0323C] bg-[#F0323C] text-white shadow-sm'
+                          : 'border-[#2A2C30] bg-[#101113] text-[#A3A6AB] hover:text-white hover:border-[#F0323C]/40'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span>{s.name}</span>
+                        <span className="ml-auto text-xs opacity-75">
+                          {zoneAllowed ? `${s.capacity - s.currentOccupancy} free` : 'Locked'}
+                        </span>
+                      </div>
+                      {!zoneAllowed && (
+                        <p className="text-[11px] text-[#FF7A80]/90 mt-1 font-normal">
+                          Your {activeTier} plan includes Cardio Zone only. Upgrade to unlock.
+                        </p>
+                      )}
+                    </button>
+                  );
+                })}
               </div>
+              <p className="mt-3 pt-3 border-t border-[#2A2C30] text-xs text-[#A3A6AB]">
+                {benefitLine}
+              </p>
             </div>
 
             {/* Date selector */}
             <div className="bg-[#1A1B1E] border border-[#2A2C30] rounded-xl p-5 shadow-lg">
               <h3 className="text-sm font-semibold text-white mb-4 flex items-center gap-2">
                 <Calendar size={16} className="text-[#F0323C]" /> Date
+                <span className="ml-auto text-[11px] text-[#A3A6AB] font-normal">
+                  {effectiveAdvanceDays}d window
+                </span>
               </h3>
               <div className="grid grid-cols-7 gap-1">
                 {dates.map((d) => {
@@ -319,20 +528,22 @@ export default function SlotBookingPage() {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-4">
                   {slots.map((slot) => {
                     const isFull = slot.bookedCount >= slot.capacity;
+                    const zoneAllowed = !hasActiveMembership || isMembershipExpired || isZoneAllowedForTier(activeTier, slot.section);
+                    const isDisabled = isFull || !zoneAllowed;
                     const isSelected = selectedSlot === slot.id;
                     const pct = Math.round((slot.bookedCount / slot.capacity) * 100);
                     return (
                       <motion.button
                         key={slot.id}
-                        whileHover={!isFull ? { scale: 1.01 } : {}}
-                        whileTap={!isFull ? { scale: 0.99 } : {}}
-                        onClick={() => !isFull && setSelectedSlot(isSelected ? null : slot.id)}
-                        disabled={isFull}
+                        whileHover={!isDisabled ? { scale: 1.01 } : {}}
+                        whileTap={!isDisabled ? { scale: 0.99 } : {}}
+                        onClick={() => !isDisabled && setSelectedSlot(isSelected ? null : slot.id)}
+                        disabled={isDisabled}
                         className={`p-4 rounded-xl text-left transition-all border ${
                           isSelected
                             ? 'border-[#F0323C] bg-[#F0323C]/10 shadow-sm'
-                            : isFull
-                            ? 'border-[#2A2C30] bg-[#101113]/50 opacity-40 cursor-not-allowed'
+                            : isDisabled
+                            ? 'border-[#2A2C30] bg-[#101113]/50 opacity-45 cursor-not-allowed'
                             : 'border-[#2A2C30] bg-[#101113] hover:border-[#F0323C]/50'
                         }`}
                       >
@@ -342,15 +553,22 @@ export default function SlotBookingPage() {
                           </span>
                           <span
                             className={`px-2 py-0.5 rounded-full text-xs font-semibold ${
-                              isFull
+                              !zoneAllowed
+                                ? 'bg-[#FF7A80]/15 text-[#FF7A80] border border-[#FF7A80]/30'
+                                : isFull
                                 ? 'bg-[#FF7A80]/15 text-[#FF7A80] border border-[#FF7A80]/30'
                                 : 'bg-[#34D399]/15 text-[#34D399] border border-[#34D399]/30'
                             }`}
                           >
-                            {isFull ? 'Full' : `${slot.capacity - slot.bookedCount} left`}
+                            {!zoneAllowed ? 'Upgrade' : isFull ? 'Full' : `${slot.capacity - slot.bookedCount} left`}
                           </span>
                         </div>
                         <p className="text-xs text-[#A3A6AB] mb-1.5">{slot.section?.name}</p>
+                        {!zoneAllowed && (
+                          <p className="text-[11px] text-[#FF7A80] mb-1">
+                            Your {activeTier} plan includes Cardio Zone only.
+                          </p>
+                        )}
                         {slot.trainer && <p className="text-xs text-[#A3A6AB]">👤 {slot.trainer.name}</p>}
                         <div className="mt-2 h-1.5 rounded-full overflow-hidden bg-[#2A2C30]">
                           <div
@@ -391,24 +609,91 @@ export default function SlotBookingPage() {
 
                   {eligibility.eligible ? (
                     <div>
-                      <p className="text-sm text-[#A3A6AB] mb-4">All 5 booking rules passed. Continue to checkout and payment.</p>
+                      <p className="text-sm text-[#A3A6AB] mb-4">
+                        {pricing.slotIncludedInMembership
+                          ? 'All booking rules passed. This slot is included in your membership.'
+                          : 'All booking rules passed. Continue to checkout.'}
+                      </p>
                       <div className="space-y-1.5 mb-5">
-                        {['Active Membership', 'Not Expired', 'No Outstanding Dues', 'Slot Available', 'No Conflict'].map((r) => (
+                        {['Active Membership', 'Not Expired', 'No Outstanding Dues', 'Slot Available', 'No Conflict', 'Plan Benefits Verified'].map((r) => (
                           <div key={r} className="flex items-center gap-2 text-xs text-[#A3A6AB]">
                             <CheckCircle size={12} className="text-[#34D399]" /> {r}
                           </div>
                         ))}
                       </div>
 
-                      {/* Replace plain confirm button with Proceed to Payment */}
-                      <motion.button
-                        whileHover={{ scale: 1.02 }}
-                        whileTap={{ scale: 0.98 }}
-                        onClick={() => setShowCheckout(true)}
-                        className="btn-primary w-full py-3.5 flex items-center justify-center gap-2 font-bold shadow-lg"
-                      >
-                        <CreditCard size={18} /> Proceed to Payment
-                      </motion.button>
+                      {weeklyAllowanceLine && (
+                        <p className="text-xs text-[#34D399] font-medium mb-4 bg-[#34D399]/10 border border-[#34D399]/30 rounded-lg px-3 py-2">
+                          {weeklyAllowanceLine}
+                        </p>
+                      )}
+
+                      {/* Optional Personal Trainer selection */}
+                      <div className="mb-4">
+                        <label className="block text-xs font-semibold text-[#A3A6AB] uppercase tracking-wider mb-1.5">
+                          Personal Trainer <span className="text-[#A3A6AB]/60 font-normal lowercase">(optional)</span>
+                        </label>
+                        <select
+                          aria-label="Personal Trainer"
+                          value={selectedTrainerId ?? ''}
+                          onChange={(e) => {
+                            const val = e.target.value ? Number(e.target.value) : null;
+                            setSelectedTrainerId(val);
+                            setAppliedCoupon(null);
+                            setCouponCode('');
+                            setCouponError(null);
+                          }}
+                          className="input-field w-full py-2.5 px-3 text-sm cursor-pointer"
+                        >
+                          <option value="">No Trainer (Self Workout)</option>
+                          {trainers.map((t) => (
+                            <option key={t.id} value={t.id}>
+                              {isFreeTrainerYes
+                                ? `${t.name} — ${t.specialty} (Free with your membership)`
+                                : `${t.name} — ${t.specialty} (+₹${t.pricePerSlot})`}
+                            </option>
+                          ))}
+                        </select>
+                        {selectedTrainer && (
+                          <p className={`mt-1.5 text-xs font-medium ${isFreeTrainerYes ? 'text-[#34D399]' : 'text-[#A3A6AB]'}`}>
+                            Free trainer with your membership: {isFreeTrainerYes ? freeTrainerYesDetail : 'No'}
+                          </p>
+                        )}
+                        {pricing.slotIncludedInMembership && finalPayable > 0 && selectedTrainer && (
+                          <p className="mt-1 text-xs text-[#A3A6AB]">
+                            Slot is free (included in your {activeTier} plan). Only the trainer fee of ₹{pricing.effectiveTrainerFee} applies.
+                          </p>
+                        )}
+                      </div>
+
+                      {pricing.slotIncludedInMembership && finalPayable === 0 ? (
+                        <motion.button
+                          whileHover={{ scale: 1.02 }}
+                          whileTap={{ scale: 0.98 }}
+                          onClick={handlePay}
+                          disabled={isProcessing}
+                          className="btn-primary w-full py-3.5 flex items-center justify-center gap-2 font-bold shadow-lg disabled:opacity-50"
+                        >
+                          {isProcessing ? (
+                            <>
+                              <Loader size={18} className="animate-spin" /> Confirming Booking...
+                            </>
+                          ) : (
+                            <>
+                              <CheckCircle size={18} /> Confirm Free Booking
+                            </>
+                          )}
+                        </motion.button>
+                      ) : (
+                        <motion.button
+                          whileHover={{ scale: 1.02 }}
+                          whileTap={{ scale: 0.98 }}
+                          onClick={() => setShowCheckout(true)}
+                          className="btn-primary w-full py-3.5 flex items-center justify-center gap-2 font-bold shadow-lg"
+                        >
+                          <CreditCard size={18} /> {pricing.slotIncludedInMembership ? `Proceed to Trainer Payment (₹${finalPayable})` : 'Proceed to Payment'}
+                        </motion.button>
+                      )}
                     </div>
                   ) : (
                     <div>
@@ -492,7 +777,11 @@ export default function SlotBookingPage() {
                           <UserCheck size={14} className="text-[#34D399]" />
                           Trainer: <strong className="text-white">{selectedTrainer.name}</strong> ({selectedTrainer.specialty})
                         </span>
-                        <span className="text-[#F0323C] font-semibold">+₹{selectedTrainer.pricePerSlot}</span>
+                        {isFreeTrainerYes ? (
+                          <span className="text-[#34D399] font-semibold">Free with your membership</span>
+                        ) : (
+                          <span className="text-[#F0323C] font-semibold">+₹{selectedTrainer.pricePerSlot}</span>
+                        )}
                       </div>
                     )}
                   </div>
@@ -509,21 +798,31 @@ export default function SlotBookingPage() {
                         setSelectedTrainerId(val);
                         // Re-validate coupon if already applied
                         if (appliedCoupon) {
-                          handleApplyCoupon(appliedCoupon.code);
+                          handleApplyCoupon(appliedCoupon.code, val);
                         }
                       }}
                       className="input-field w-full py-2.5 px-3 text-sm cursor-pointer"
                     >
-                      <option value="">No Trainer (Self Workout) — ₹0</option>
+                      <option value="">
+                        {isFreeTrainerYes ? 'No Trainer (Self Workout)' : 'No Trainer (Self Workout) — ₹0'}
+                      </option>
                       {trainers.map((t) => (
                         <option key={t.id} value={t.id}>
-                          {t.name} — {t.specialty} (+₹{t.pricePerSlot})
+                          {isFreeTrainerYes
+                            ? `${t.name} — ${t.specialty} (Free with your membership)`
+                            : `${t.name} — ${t.specialty} (+₹${t.pricePerSlot})`}
                         </option>
                       ))}
                     </select>
+                    {selectedTrainer && (
+                      <p className={`mt-2 text-xs font-medium ${isFreeTrainerYes ? 'text-[#34D399]' : 'text-[#A3A6AB]'}`}>
+                        Free trainer with your membership: {isFreeTrainerYes ? freeTrainerYesDetail : 'No'}
+                      </p>
+                    )}
                   </div>
 
-                  {/* 3. Coupon Code & Available Coupons */}
+                  {/* 3. Coupon Code & Available Coupons (only when a fee applies) */}
+                  {!(pricing.slotIncludedInMembership && pricing.effectiveTrainerFee === 0) && (
                   <div>
                     <label className="block text-xs font-semibold text-[#A3A6AB] uppercase tracking-wider mb-2">
                       Promo / Coupon Code
@@ -604,19 +903,34 @@ export default function SlotBookingPage() {
                       </div>
                     )}
                   </div>
+                  )}
 
                   {/* 4. Price Breakdown */}
                   <div className="bg-[#101113] border border-[#2A2C30] rounded-xl p-4 space-y-2.5 text-xs">
                     <p className="font-semibold text-[#A3A6AB] uppercase tracking-wider text-[11px] mb-2">Price Breakdown</p>
                     <div className="flex justify-between text-[#A3A6AB]">
                       <span>Slot Base Fee</span>
-                      <span className="text-white font-medium">₹{baseSlotPrice}</span>
+                      {pricing.slotIncludedInMembership ? (
+                        <span className="text-[#34D399] font-semibold">Free (Included in {activeTier} plan)</span>
+                      ) : (
+                        <span className="text-white font-medium">₹{baseSlotPrice}</span>
+                      )}
                     </div>
                     {selectedTrainer && (
-                      <div className="flex justify-between text-[#A3A6AB]">
-                        <span>Trainer Fee ({selectedTrainer.name})</span>
-                        <span className="text-white font-medium">₹{trainerFee}</span>
-                      </div>
+                      isFreeTrainerYes ? (
+                        <div className="space-y-1">
+                          <div className="flex justify-between text-[#34D399]">
+                            <span>Personal trainer</span>
+                            <span className="font-semibold">Free (included in your membership)</span>
+                          </div>
+                          <p className="text-[11px] text-[#34D399]/80">Free trainer session used</p>
+                        </div>
+                      ) : (
+                        <div className="flex justify-between text-[#A3A6AB]">
+                          <span>Trainer Fee ({selectedTrainer.name})</span>
+                          <span className="text-white font-medium">₹{pricing.trainerFee}</span>
+                        </div>
+                      )
                     )}
                     {appliedCoupon && (
                       <div className="flex justify-between text-[#34D399]">
@@ -632,59 +946,69 @@ export default function SlotBookingPage() {
                     </div>
                   </div>
 
-                  {/* 5. Payment Methods (Simulated Gateway) */}
-                  <div>
-                    <label className="block text-xs font-semibold text-[#A3A6AB] uppercase tracking-wider mb-2">
-                      Payment Method
-                    </label>
-                    <div className="grid grid-cols-3 gap-2 mb-3">
-                      {[
-                        { key: 'UPI', label: 'UPI / QR', icon: Smartphone },
-                        { key: 'CARD', label: 'Card', icon: CreditCard },
-                        { key: 'NET_BANKING', label: 'Net Banking', icon: Building },
-                      ].map((m) => (
-                        <button
-                          key={m.key}
-                          type="button"
-                          onClick={() => setPaymentMethod(m.key as any)}
-                          className={`py-2.5 px-3 rounded-xl border text-xs font-semibold flex flex-col items-center gap-1.5 transition-all ${
-                            paymentMethod === m.key
-                              ? 'border-[#F0323C] bg-[#F0323C] text-white shadow-sm'
-                              : 'border-[#2A2C30] bg-[#101113] text-[#A3A6AB] hover:text-white hover:border-[#F0323C]/30'
-                          }`}
-                        >
-                          <m.icon size={16} />
-                          {m.label}
-                        </button>
-                      ))}
+                  {/* 5. Payment Methods (skipped when total is Rs. 0) */}
+                  {finalPayable === 0 ? (
+                    <div className="bg-[#34D399]/10 border border-[#34D399]/30 rounded-xl p-4 flex items-center gap-3 text-xs">
+                      <ShieldCheck size={18} className="text-[#34D399] shrink-0" />
+                      <div>
+                        <p className="text-sm font-semibold text-[#34D399]">Covered by membership</p>
+                        <p className="text-[#A3A6AB] mt-0.5">No card or UPI details required.</p>
+                      </div>
                     </div>
+                  ) : (
+                    <div>
+                      <label className="block text-xs font-semibold text-[#A3A6AB] uppercase tracking-wider mb-2">
+                        Payment Method
+                      </label>
+                      <div className="grid grid-cols-3 gap-2 mb-3">
+                        {[
+                          { key: 'UPI', label: 'UPI / QR', icon: Smartphone },
+                          { key: 'CARD', label: 'Card', icon: CreditCard },
+                          { key: 'NET_BANKING', label: 'Net Banking', icon: Building },
+                        ].map((m) => (
+                          <button
+                            key={m.key}
+                            type="button"
+                            onClick={() => setPaymentMethod(m.key as any)}
+                            className={`py-2.5 px-3 rounded-xl border text-xs font-semibold flex flex-col items-center gap-1.5 transition-all ${
+                              paymentMethod === m.key
+                                ? 'border-[#F0323C] bg-[#F0323C] text-white shadow-sm'
+                                : 'border-[#2A2C30] bg-[#101113] text-[#A3A6AB] hover:text-white hover:border-[#F0323C]/30'
+                            }`}
+                          >
+                            <m.icon size={16} />
+                            {m.label}
+                          </button>
+                        ))}
+                      </div>
 
-                    {paymentMethod === 'UPI' && (
-                      <div className="bg-[#101113] border border-[#2A2C30] rounded-xl p-3 flex items-center justify-between text-xs">
-                        <span className="text-[#A3A6AB]">Simulated VPA:</span>
-                        <span className="font-mono text-white font-semibold">{upiId}</span>
-                      </div>
-                    )}
-                    {paymentMethod === 'CARD' && (
-                      <div className="bg-[#101113] border border-[#2A2C30] rounded-xl p-3 flex items-center justify-between text-xs">
-                        <span className="text-[#A3A6AB]">Test Card:</span>
-                        <span className="font-mono text-white font-semibold">•••• •••• •••• 4242</span>
-                      </div>
-                    )}
-                    {paymentMethod === 'NET_BANKING' && (
-                      <div className="bg-[#101113] border border-[#2A2C30] rounded-xl p-3 flex items-center justify-between text-xs">
-                        <span className="text-[#A3A6AB]">Selected Bank:</span>
-                        <span className="text-white font-semibold">HDFC Bank (Instant Sandbox)</span>
-                      </div>
-                    )}
+                      {paymentMethod === 'UPI' && (
+                        <div className="bg-[#101113] border border-[#2A2C30] rounded-xl p-3 flex items-center justify-between text-xs">
+                          <span className="text-[#A3A6AB]">Simulated VPA:</span>
+                          <span className="font-mono text-white font-semibold">{upiId}</span>
+                        </div>
+                      )}
+                      {paymentMethod === 'CARD' && (
+                        <div className="bg-[#101113] border border-[#2A2C30] rounded-xl p-3 flex items-center justify-between text-xs">
+                          <span className="text-[#A3A6AB]">Test Card:</span>
+                          <span className="font-mono text-white font-semibold">•••• •••• •••• 4242</span>
+                        </div>
+                      )}
+                      {paymentMethod === 'NET_BANKING' && (
+                        <div className="bg-[#101113] border border-[#2A2C30] rounded-xl p-3 flex items-center justify-between text-xs">
+                          <span className="text-[#A3A6AB]">Selected Bank:</span>
+                          <span className="text-white font-semibold">HDFC Bank (Instant Sandbox)</span>
+                        </div>
+                      )}
 
-                    <div className="mt-2.5 flex items-center gap-1.5 text-[11px] text-[#A3A6AB]/80">
-                      <ShieldCheck size={14} className="text-[#34D399]" />
-                      <span>Test Mode — Simulated payment gateway, no real money is charged.</span>
+                      <div className="mt-2.5 flex items-center gap-1.5 text-[11px] text-[#A3A6AB]/80">
+                        <ShieldCheck size={14} className="text-[#34D399]" />
+                        <span>Test Mode — Simulated payment gateway, no real money is charged.</span>
+                      </div>
                     </div>
-                  </div>
+                  )}
 
-                  {/* Pay Button */}
+                  {/* Pay / Confirm Button */}
                   <motion.button
                     whileHover={{ scale: 1.01 }}
                     whileTap={{ scale: 0.99 }}
@@ -695,7 +1019,11 @@ export default function SlotBookingPage() {
                     {isProcessing ? (
                       <>
                         <Loader size={18} className="animate-spin" />
-                        Processing Payment...
+                        {finalPayable === 0 ? 'Confirming Booking...' : 'Processing Payment...'}
+                      </>
+                    ) : finalPayable === 0 ? (
+                      <>
+                        Confirm Booking (₹0) <ArrowRight size={18} />
                       </>
                     ) : (
                       <>
@@ -716,7 +1044,9 @@ export default function SlotBookingPage() {
                   </div>
 
                   <div>
-                    <h3 className="font-display text-2xl font-black text-white">Payment Successful!</h3>
+                    <h3 className="font-display text-2xl font-black text-white">
+                      {(checkoutSuccess.payment?.finalAmount ?? finalPayable) === 0 ? 'Booking Confirmed!' : 'Payment Successful!'}
+                    </h3>
                     <p className="text-xs text-[#A3A6AB] mt-1">
                       Your slot reservation is confirmed. Present your QR at the entrance.
                     </p>
@@ -764,7 +1094,9 @@ export default function SlotBookingPage() {
                     <div className="flex justify-between pt-2 border-t border-[#2A2C30]">
                       <span className="text-[#A3A6AB]">Amount Paid:</span>
                       <span className="text-[#34D399] font-bold">
-                        ₹{checkoutSuccess.payment?.finalAmount ?? finalPayable} ({checkoutSuccess.payment?.method || paymentMethod})
+                        {(checkoutSuccess.payment?.finalAmount ?? finalPayable) === 0
+                          ? 'Rs. 0 — Covered by membership'
+                          : `₹${checkoutSuccess.payment?.finalAmount ?? finalPayable} (${checkoutSuccess.payment?.method || paymentMethod})`}
                       </span>
                     </div>
                   </div>

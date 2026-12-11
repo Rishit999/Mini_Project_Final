@@ -45,7 +45,7 @@ export async function getRules(_req: AuthRequest, res: Response) {
 
 export async function updateRule(req: AuthRequest, res: Response) {
   try {
-    const id = Number(req.params.id);
+    const id = parseInt(String(req.params.id), 10);
     const { ruleValue, isActive } = req.body;
     const rule = await prisma.gymRule.update({ where: { id }, data: { ruleValue, isActive } });
     res.json({ success: true, data: rule, message: 'Rule updated successfully' });
@@ -57,6 +57,7 @@ export async function updateRule(req: AuthRequest, res: Response) {
 export async function getTrainers(_req: AuthRequest, res: Response) {
   try {
     const trainers = await prisma.trainer.findMany({
+      where: { isActive: true },
       include: { user: { select: { email: true } } },
       orderBy: { id: 'asc' },
     });
@@ -96,7 +97,7 @@ export async function createTrainer(req: AuthRequest, res: Response) {
 
 export async function updateTrainer(req: AuthRequest, res: Response) {
   try {
-    const id = Number(req.params.id);
+    const id = parseInt(String(req.params.id), 10);
     const { name, specialty, pricePerSlot, isActive } = req.body;
     const trainer = await prisma.trainer.update({
       where: { id },
@@ -137,15 +138,15 @@ export async function getPaymentSummary(_req: AuthRequest, res: Response) {
     const [totalAgg, todayAgg, refundAgg, paidMemCount] = await Promise.all([
       prisma.payment.aggregate({
         _sum: { finalAmount: true },
-        where: { status: { in: ['PAID', 'COMPLETED'] } },
+        where: { status: { in: ['PAID', 'COMPLETED'] }, method: { not: 'MEMBERSHIP' }, finalAmount: { gt: 0 } },
       }),
       prisma.payment.aggregate({
         _sum: { finalAmount: true },
-        where: { status: { in: ['PAID', 'COMPLETED'] }, createdAt: { gte: today } },
+        where: { status: { in: ['PAID', 'COMPLETED'] }, method: { not: 'MEMBERSHIP' }, finalAmount: { gt: 0 }, createdAt: { gte: today } },
       }),
       prisma.payment.aggregate({
         _sum: { finalAmount: true },
-        where: { status: 'REFUNDED' },
+        where: { status: 'REFUNDED', method: { not: 'MEMBERSHIP' }, finalAmount: { gt: 0 } },
       }),
       prisma.payment.count({
         where: { membershipId: { not: null }, status: { in: ['PAID', 'COMPLETED'] } },
@@ -203,7 +204,7 @@ export async function createCoupon(req: AuthRequest, res: Response) {
 
 export async function updateCoupon(req: AuthRequest, res: Response) {
   try {
-    const id = Number(req.params.id);
+    const id = parseInt(String(req.params.id), 10);
     const { value, usageLimit, active } = req.body;
     const coupon = await prisma.coupon.update({
       where: { id },

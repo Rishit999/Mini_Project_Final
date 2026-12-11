@@ -4,6 +4,17 @@ import prisma from '../../config/database';
 import { signToken } from '../../utils/jwt';
 import { AuthRequest } from '../../middleware/auth.middleware';
 
+function isDatabaseUnavailableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { code?: string; name?: string; message?: string };
+  const msg = String(e.message || '');
+  return (
+    e.code === 'P1001' ||
+    e.name === 'PrismaClientInitializationError' ||
+    msg.includes("Can't reach database server")
+  );
+}
+
 export async function login(req: Request, res: Response) {
   try {
     const { email, password } = req.body;
@@ -12,8 +23,9 @@ export async function login(req: Request, res: Response) {
       return;
     }
 
+    const cleanEmail = String(email).trim().toLowerCase();
     const user = await prisma.user.findUnique({
-      where: { email },
+      where: { email: cleanEmail },
       include: { member: true },
     });
 
@@ -39,12 +51,54 @@ export async function login(req: Request, res: Response) {
     });
   } catch (err) {
     console.error('[Auth/login]', err);
+    if (isDatabaseUnavailableError(err)) {
+      res.status(503).json({ success: false, error: 'Database unavailable', code: 'DB_UNAVAILABLE' });
+      return;
+    }
     res.status(500).json({ success: false, error: 'Login failed' });
   }
 }
 
 export async function register(req: Request, res: Response) {
   try {
+    const requestedRole = String(req.body.role || 'MEMBER').trim().toUpperCase();
+    if (requestedRole !== 'MEMBER' && requestedRole !== 'ADMIN') {
+      res.status(400).json({ success: false, error: 'Invalid role selected' });
+      return;
+    }
+
+    if (requestedRole === 'ADMIN') {
+      const { name, email, password } = req.body;
+      if (!name || !email || !password) {
+        res.status(400).json({ success: false, error: 'Name, email, and password are required' });
+        return;
+      }
+
+      const cleanEmail = String(email).trim().toLowerCase();
+      const existing = await prisma.user.findUnique({ where: { email: cleanEmail } });
+      if (existing) {
+        res.status(409).json({ success: false, error: 'Email already registered' });
+        return;
+      }
+
+      const passwordHash = await bcrypt.hash(password, 12);
+      const user = await prisma.user.create({
+        data: { email: cleanEmail, passwordHash, role: 'ADMIN' },
+      });
+
+      const token = signToken({ userId: user.id, role: 'ADMIN' });
+
+      res.status(201).json({
+        success: true,
+        message: 'Admin account created successfully!',
+        data: {
+          token,
+          user: { id: user.id, email: user.email, role: user.role, name: String(name).trim() },
+        },
+      });
+      return;
+    }
+
     const { email, password, firstName, lastName, phone, dateOfBirth, gender } = req.body;
 
     if (!email || !password || !firstName || !lastName || !phone || !dateOfBirth || !gender) {
@@ -52,7 +106,8 @@ export async function register(req: Request, res: Response) {
       return;
     }
 
-    const existing = await prisma.user.findUnique({ where: { email } });
+    const cleanEmail = String(email).trim().toLowerCase();
+    const existing = await prisma.user.findUnique({ where: { email: cleanEmail } });
     if (existing) {
       res.status(409).json({ success: false, error: 'Email already registered' });
       return;
@@ -62,7 +117,7 @@ export async function register(req: Request, res: Response) {
 
     const result = await prisma.$transaction(async (tx) => {
       const user = await tx.user.create({
-        data: { email, passwordHash, role: 'MEMBER' },
+        data: { email: cleanEmail, passwordHash, role: 'MEMBER' },
       });
       const member = await tx.member.create({
         data: { userId: user.id, firstName, lastName, phone, dateOfBirth: new Date(dateOfBirth), gender },
@@ -83,6 +138,10 @@ export async function register(req: Request, res: Response) {
     });
   } catch (err) {
     console.error('[Auth/register]', err);
+    if (isDatabaseUnavailableError(err)) {
+      res.status(503).json({ success: false, error: 'Database unavailable', code: 'DB_UNAVAILABLE' });
+      return;
+    }
     res.status(500).json({ success: false, error: 'Registration failed' });
   }
 }

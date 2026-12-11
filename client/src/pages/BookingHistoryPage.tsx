@@ -95,48 +95,51 @@ export default function BookingHistoryPage() {
         notes: customNotes,
       });
 
-      const refundedAmount =
-        res.data?.refundedAmount ??
-        cancellingBooking.payment?.finalAmount ??
-        200;
+      const paymentInfo = cancellingBooking.payment || cancellingBooking.payments?.[0];
+      const refundedAmount = Number(
+        res.data?.refundedAmount ?? paymentInfo?.finalAmount ?? 0
+      );
 
-      // Update state immediately: mark CANCELLED and REFUNDED
+      // Update state immediately: mark CANCELLED; only mark REFUNDED if money was actually paid
       setBookings((prev) =>
-        prev.map((b) =>
-          b.id === cancellingBooking.id
-            ? {
-                ...b,
-                status: 'CANCELLED',
-                cancelReason: selectedReason,
-                payment: b.payment
-                  ? { ...b.payment, status: 'REFUNDED' }
-                  : { status: 'REFUNDED', finalAmount: refundedAmount, method: 'UPI' },
-              }
-            : b
-        )
+        prev.map((b) => {
+          if (b.id !== cancellingBooking.id) return b;
+          const existingPayment = b.payment || b.payments?.[0];
+          return {
+            ...b,
+            status: 'CANCELLED',
+            cancelReason: selectedReason,
+            payment: existingPayment
+              ? { ...existingPayment, status: refundedAmount > 0 ? 'REFUNDED' : existingPayment.status }
+              : undefined,
+          };
+        })
       );
 
-      // Add persistent notification to navbar
-      addNotification({
-        title: 'Refund Initiated',
-        message: `Your booking #${cancellingBooking.id} (${cancellingBooking.slot?.section?.name || 'Gym Slot'}) is cancelled. Your payment of ₹${refundedAmount} will be refunded within 5 to 7 working days. 😢`,
-        type: 'refund',
-        amount: refundedAmount,
-      });
+      if (refundedAmount > 0) {
+        addNotification({
+          title: 'Refund Initiated',
+          message: `Your booking #${cancellingBooking.id} (${cancellingBooking.slot?.section?.name || 'Gym Slot'}) is cancelled. Your payment of ₹${refundedAmount} will be refunded within 5 to 7 working days. 😢`,
+          type: 'refund',
+          amount: refundedAmount,
+        });
 
-      // Show toast notification
-      toast.success(
-        `Booking #${cancellingBooking.id} cancelled. ₹${refundedAmount} refund initiated 😢`,
-        { icon: '😢', duration: 4000 }
-      );
+        toast.success(
+          `Booking #${cancellingBooking.id} cancelled. ₹${refundedAmount} refund initiated 😢`,
+          { icon: '😢', duration: 4000 }
+        );
 
-      // Open friendly refund dialog
-      setRefundFeedback({
-        amount: refundedAmount,
-        sectionName: cancellingBooking.slot?.section?.name || 'Workout Session',
-        bookingId: cancellingBooking.id,
-        message: `Sorry to see you go 😢 Your booking is cancelled and your payment of Rs.${refundedAmount} will be refunded to your original payment method within 5 to 7 working days.`,
-      });
+        setRefundFeedback({
+          amount: refundedAmount,
+          sectionName: cancellingBooking.slot?.section?.name || 'Workout Session',
+          bookingId: cancellingBooking.id,
+          message: `Sorry to see you go 😢 Your booking is cancelled and your payment of Rs.${refundedAmount} will be refunded to your original payment method within 5 to 7 working days.`,
+        });
+      } else {
+        toast.success(
+          `Booking #${cancellingBooking.id} cancelled. Your weekly allowance has been restored.`
+        );
+      }
 
       // Close cancellation reason modal
       setCancellingBooking(null);
@@ -198,7 +201,11 @@ export default function BookingHistoryPage() {
               const cfg = STATUS_CONFIG[booking.status] || STATUS_CONFIG.CONFIRMED;
               const canCancel = isFutureBooking(booking);
               const isCancelled = booking.status === 'CANCELLED';
-              const isRefunded = booking.payment?.status === 'REFUNDED';
+              const payment = booking.payment || booking.payments?.[0] || null;
+              const isRefunded = payment?.status === 'REFUNDED';
+              const isFreeMembership =
+                payment?.method === 'MEMBERSHIP' ||
+                (payment && Number(payment.finalAmount ?? 0) === 0);
 
               return (
                 <motion.div
@@ -219,7 +226,7 @@ export default function BookingHistoryPage() {
                         </span>
                         <span className="text-xs text-[#A3A6AB]">#{String(booking.id).padStart(5, '0')}</span>
 
-                        {booking.payment && (
+                        {payment && (
                           <span
                             className={`text-xs px-2 py-0.5 rounded font-mono ${
                               isRefunded
@@ -227,7 +234,11 @@ export default function BookingHistoryPage() {
                                 : 'bg-[#34D399]/10 text-[#34D399] border border-[#34D399]/30'
                             }`}
                           >
-                            {isRefunded ? 'REFUNDED' : 'PAID'} ₹{booking.payment.finalAmount} ({booking.payment.method})
+                            {isRefunded
+                              ? `REFUNDED ₹${payment.finalAmount} (${payment.method})`
+                              : isFreeMembership
+                              ? 'Free - included in membership'
+                              : `PAID ₹${payment.finalAmount} (${payment.method})`}
                           </span>
                         )}
                       </div>

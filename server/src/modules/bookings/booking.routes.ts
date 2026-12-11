@@ -5,6 +5,7 @@ import {
   validateCoupon,
   getCoupons,
   getTrainers,
+  getBenefitsStatus,
   getBookings,
   cancelBooking,
   checkEligibility,
@@ -12,11 +13,12 @@ import {
 } from './booking.controller';
 import { authenticate } from '../../middleware/auth.middleware';
 
-const router = Router();
+const router: Router = Router();
 router.use(authenticate);
 
 router.post('/checkout', checkout);
 router.post('/validate-coupon', validateCoupon);
+router.get('/benefits-status', getBenefitsStatus);
 router.get('/coupons', getCoupons);
 router.get('/trainers', getTrainers);
 

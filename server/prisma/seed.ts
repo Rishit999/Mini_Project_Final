@@ -160,7 +160,7 @@ async function main() {
     });
   }
 
-  // ── Generate Slots for next 7 days ────────────────────────
+  // ── Generate Slots for next 31 days (supports VIP 30-day advance window) ──
   console.log('📅 Seeding gym slots...');
   const timeSlots = [
     { start: '05:30', end: '06:30' }, { start: '06:30', end: '07:30' },
@@ -172,32 +172,39 @@ async function main() {
   ];
   const trainerMap = [trainers[2], trainers[0], trainers[1], trainers[3]];
 
-  for (let d = 0; d < 14; d++) {
-    const slotDate = new Date();
-    slotDate.setDate(slotDate.getDate() + d);
-    slotDate.setHours(0, 0, 0, 0);
+  const now = new Date();
+  const slotsToCreate: Array<{
+    sectionId: number;
+    trainerId: number;
+    date: Date;
+    startTime: string;
+    endTime: string;
+    capacity: number;
+    bookedCount: number;
+  }> = [];
+
+  for (let d = 0; d <= 30; d++) {
+    const slotDate = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate() + d));
 
     for (let si = 0; si < sections.length; si++) {
       for (const ts of timeSlots) {
-        const exists = await prisma.gymSlot.findFirst({
-          where: { sectionId: sections[si].id, date: slotDate, startTime: ts.start },
+        slotsToCreate.push({
+          sectionId: sections[si].id,
+          trainerId: trainerMap[si].id,
+          date: slotDate,
+          startTime: ts.start,
+          endTime: ts.end,
+          capacity: sections[si].capacity,
+          bookedCount: 0,
         });
-        if (!exists) {
-          await prisma.gymSlot.create({
-            data: {
-              sectionId: sections[si].id,
-              trainerId: trainerMap[si].id,
-              date: slotDate,
-              startTime: ts.start,
-              endTime: ts.end,
-              capacity: sections[si].capacity,
-              bookedCount: 0,
-            },
-          });
-        }
       }
     }
   }
+
+  await prisma.gymSlot.createMany({
+    data: slotsToCreate,
+    skipDuplicates: true,
+  });
 
   console.log('\n✅ Seeding complete!');
   console.log('─────────────────────────────────────────');

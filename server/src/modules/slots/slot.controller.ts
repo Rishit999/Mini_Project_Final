@@ -30,7 +30,11 @@ export async function getSlotsByDate(req: AuthRequest, res: Response) {
     const { date, sectionId } = req.query;
     if (!date) { res.status(400).json({ success: false, error: 'Date is required' }); return; }
 
-    const targetDate = new Date(date as string);
+    const dateStr = String(date);
+    const ymdMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+    const targetDate = ymdMatch
+      ? new Date(Number(ymdMatch[1]), Number(ymdMatch[2]) - 1, Number(ymdMatch[3]), 0, 0, 0, 0)
+      : new Date(dateStr);
     targetDate.setHours(0, 0, 0, 0);
     const nextDay = new Date(targetDate);
     nextDay.setDate(nextDay.getDate() + 1);
@@ -56,7 +60,7 @@ export async function getSlotsByDate(req: AuthRequest, res: Response) {
 export async function getSlotById(req: AuthRequest, res: Response) {
   try {
     const slot = await prisma.gymSlot.findUnique({
-      where: { id: parseInt(req.params.id) },
+      where: { id: parseInt(String(req.params.id)) },
       include: { section: true, trainer: true },
     });
     if (!slot) { res.status(404).json({ success: false, error: 'Slot not found' }); return; }

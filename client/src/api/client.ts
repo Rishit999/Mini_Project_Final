@@ -15,29 +15,52 @@ apiClient.interceptors.request.use((config) => {
   return config;
 });
 
-// Interceptor: if backend is offline or unreachable, seamlessly provide Demo Mock response!
+// Interceptor: use Demo Mock response ONLY when the app is in Demo Mode or backend is unreachable (never for live authenticated API errors)
 apiClient.interceptors.response.use(
   (res) => res,
   (err) => {
-    // If backend 401 Unauthorized
-    if (err.response?.status === 401) {
+    const reqUrl = String(err.config?.url || '');
+    const isAuthAttempt = reqUrl.includes('/auth/login') || reqUrl.includes('/auth/register');
+
+    const token = useAuthStore.getState().token;
+    const isDemoSession = typeof token === 'string' && token.startsWith('jwt-token-');
+    const isLiveAuthenticatedUser = Boolean(token && !isDemoSession);
+
+    // If backend 401 Unauthorized (never reload for Demo Mode tokens or during login/register)
+    if (err.response?.status === 401 && !isAuthAttempt && !isDemoSession) {
       useAuthStore.getState().logout();
       window.location.href = '/auth';
       return Promise.reject(err);
     }
 
-    // Check if backend is offline:
-    // When Vite's dev server proxy can't connect to port 3000, it returns 500 with AggregateError (ECONNREFUSED)
-    // Or network errors, 502, 503, 504, 404 proxy routes
-    const isBackendOffline =
+    // Express API errors always return a JSON object with `success: false` (or `error`).
+    // Vite's proxy offline error returns 500 with an empty or non-JSON body.
+    const hasExpressJsonError = Boolean(
+      err.response?.data &&
+      typeof err.response.data === 'object' &&
+      ('success' in err.response.data || 'error' in err.response.data)
+    );
+
+    const isNetworkOffline =
       !err.response ||
       err.code === 'ERR_NETWORK' ||
       err.code === 'ECONNABORTED' ||
-      (err.response?.status >= 500) ||
-      (err.response?.status === 404 && err.config?.url);
+      (err.response.status >= 500 && !hasExpressJsonError);
 
-    if (isBackendOffline) {
-      console.warn(`[GYMVERSE Demo Mode] Backend offline. Using mock response for: ${err.config?.url}`);
+    const isDbUnavailableForAuth =
+      isAuthAttempt &&
+      Boolean(
+        err.response &&
+        err.response.status >= 500
+      );
+
+    // Never silently switch a logged-in live user to mock data on 404 or 500 responses.
+    // When unauthenticated on login/register and DB/server is down (e.g. XAMPP not started), fall back seamlessly to Demo Mode.
+    const shouldUseMock =
+      isDemoSession || (!isLiveAuthenticatedUser && (isNetworkOffline || isDbUnavailableForAuth));
+
+    if (shouldUseMock) {
+      console.warn(`[GYMVERSE Demo Mode] Using mock response for: ${err.config?.url}`);
       let reqData = err.config?.data;
       if (typeof reqData === 'string') {
         try { reqData = JSON.parse(reqData); } catch {}
@@ -46,6 +69,9 @@ apiClient.interceptors.response.use(
         reqData = err.config.params;
       }
       const mockRes = getMockResponse(err.config?.method || 'get', err.config?.url || '', reqData);
+      if (mockRes && typeof mockRes.status === 'number' && mockRes.status >= 400) {
+        return Promise.reject({ response: mockRes, config: err.config, isMockError: true });
+      }
       return Promise.resolve(mockRes);
     }
 

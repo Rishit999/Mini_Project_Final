@@ -110,13 +110,16 @@ enum MembershipStatus {
 // PAYMENTS
 // ─────────────────────────────────────────────
 model Payment {
-  id            Int           @id @default(autoincrement())
-  memberId      Int           @map("member_id")
-  membershipId  Int?          @map("membership_id")
-  bookingId     Int?          @map("booking_id")
-  amount        Decimal       @db.Decimal(10, 2)
-  discount      Decimal       @default(0) @db.Decimal(10, 2)
-  couponCode    String?       @map("coupon_code") @db.VarChar(50)
+  id                     Int           @id @default(autoincrement())
+  memberId               Int           @map("member_id")
+  membershipId           Int?          @map("membership_id")
+  bookingId              Int?          @map("booking_id")
+  amount                 Decimal       @db.Decimal(10, 2)
+  membershipDiscount     Decimal       @default(0) @map("membership_discount") @db.Decimal(10, 2)
+  membershipTier         String?       @map("membership_tier") @db.VarChar(20)
+  freeTrainerSessionUsed Boolean       @default(false) @map("free_trainer_session_used")
+  discount               Decimal       @default(0) @db.Decimal(10, 2)
+  couponCode             String?       @map("coupon_code") @db.VarChar(50)
   couponId      Int?          @map("coupon_id")
   finalAmount   Decimal       @default(0) @map("final_amount") @db.Decimal(10, 2)
   method        PaymentMethod @default(UPI)
@@ -141,6 +144,7 @@ enum PaymentMethod {
   UPI
   NET_BANKING
   WALLET
+  MEMBERSHIP
 }
 
 enum PaymentStatus {
@@ -286,11 +290,12 @@ enum SlotStatus {
 // SLOT BOOKINGS
 // ─────────────────────────────────────────────
 model SlotBooking {
-  id          Int           @id @default(autoincrement())
-  memberId    Int           @map("member_id")
-  slotId      Int           @map("slot_id")
-  trainerId   Int?          @map("trainer_id")
-  status      BookingStatus @default(CONFIRMED)
+  id                     Int           @id @default(autoincrement())
+  memberId               Int           @map("member_id")
+  slotId                 Int           @map("slot_id")
+  trainerId              Int?          @map("trainer_id")
+  freeTrainerSessionUsed Boolean       @default(false) @map("free_trainer_session_used")
+  status                 BookingStatus @default(CONFIRMED)
   bookedAt    DateTime      @default(now()) @map("booked_at")
   qrToken     String?       @unique @map("qr_token") @db.VarChar(500)
   checkedInAt DateTime?     @map("checked_in_at")

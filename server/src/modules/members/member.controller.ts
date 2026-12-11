@@ -1,6 +1,7 @@
 import { Response } from 'express';
 import prisma from '../../config/database';
 import { AuthRequest } from '../../middleware/auth.middleware';
+import { getMemberBenefitsSummary } from '../../utils/membershipBenefits.service';
 
 export async function getMembers(_req: AuthRequest, res: Response) {
   try {
@@ -19,7 +20,7 @@ export async function getMembers(_req: AuthRequest, res: Response) {
 
 export async function getMember(req: AuthRequest, res: Response) {
   try {
-    const id = parseInt(req.params.id);
+    const id = parseInt(String(req.params.id));
     // Members can only view their own profile; admins can view any
     if (req.userRole !== 'ADMIN' && req.memberId !== id) {
       res.status(403).json({ success: false, error: 'Access denied' });
@@ -42,7 +43,7 @@ export async function getMember(req: AuthRequest, res: Response) {
 
 export async function updateMember(req: AuthRequest, res: Response) {
   try {
-    const id = parseInt(req.params.id);
+    const id = parseInt(String(req.params.id));
     if (req.userRole !== 'ADMIN' && req.memberId !== id) {
       res.status(403).json({ success: false, error: 'Access denied' }); return;
     }
@@ -63,12 +64,13 @@ export async function getMemberStats(req: AuthRequest, res: Response) {
     if (req.userRole !== 'ADMIN' && req.memberId !== id) {
       res.status(403).json({ success: false, error: 'Access denied' }); return;
     }
-    const [totalBookings, confirmedBookings, completedWorkouts, achievements, activeMembership] = await Promise.all([
+    const [totalBookings, confirmedBookings, completedWorkouts, achievements, activeMembership, benefitsSummary] = await Promise.all([
       prisma.slotBooking.count({ where: { memberId: id } }),
       prisma.slotBooking.count({ where: { memberId: id, status: 'CONFIRMED' } }),
       prisma.slotBooking.count({ where: { memberId: id, status: 'COMPLETED' } }),
       prisma.memberAchievement.count({ where: { memberId: id } }),
       prisma.membership.findFirst({ where: { memberId: id, status: 'ACTIVE' }, orderBy: { endDate: 'desc' } }),
+      getMemberBenefitsSummary(id).catch(() => null),
     ]);
     const member = await prisma.member.findUnique({ where: { id }, select: { workoutStreak: true, totalXp: true } });
     res.json({
@@ -81,6 +83,7 @@ export async function getMemberStats(req: AuthRequest, res: Response) {
         workoutStreak: member?.workoutStreak ?? 0,
         totalXp: member?.totalXp ?? 0,
         activeMembership,
+        benefitsSummary,
       },
     });
   } catch (err) {

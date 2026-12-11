@@ -1,3 +1,5 @@
+export * from './membershipBenefits';
+
 // User & Auth types
 export type UserRole = 'MEMBER' | 'ADMIN' | 'TRAINER';
 

@@ -235,12 +235,16 @@ export default function AdminDashboard() {
         p.member?.lastName?.toLowerCase().includes(query) ||
         p.member?.user?.email?.toLowerCase().includes(query) ||
         p.couponCode?.toLowerCase().includes(query) ||
+        p.method?.toLowerCase().includes(query) ||
+        p.notes?.toLowerCase().includes(query) ||
         p.type?.toLowerCase().includes(query);
 
       const isPaid = p.status === 'PAID' || p.status === 'COMPLETED';
+      const isMembershipCovered = p.method === 'MEMBERSHIP';
       const matchesStatus =
         paymentStatusFilter === 'ALL' ||
-        (paymentStatusFilter === 'PAID' && isPaid) ||
+        (paymentStatusFilter === 'PAID' && isPaid && !isMembershipCovered) ||
+        (paymentStatusFilter === 'MEMBERSHIP' && isMembershipCovered) ||
         p.status?.toUpperCase() === paymentStatusFilter;
 
       return matchesSearch && matchesStatus;
@@ -352,26 +356,26 @@ export default function AdminDashboard() {
               ))}
             </div>
 
-            {/* Section occupancy */}
-            <div className="bg-[#1A1B1E] border border-[#2A2C30] rounded-xl p-6 shadow-md">
-              <h3 className="font-semibold text-white mb-4">Section Occupancy</h3>
-              <div className="space-y-3">
-                {stats.sections?.map((s: any) => {
-                  const pct = s.capacity > 0 ? Math.round((s.currentOccupancy / s.capacity) * 100) : 0;
-                  return (
-                    <div key={s.name}>
-                      <div className="flex justify-between text-xs mb-1">
-                        <span className="text-[#A3A6AB]">{s.name}</span>
-                        <span className="text-white font-medium">{s.currentOccupancy}/{s.capacity}</span>
+              {/* Section occupancy */}
+              <div className="bg-[#1A1B1E] border border-[#2A2C30] rounded-xl p-6 shadow-md">
+                <h3 className="font-semibold text-white mb-4">Section Occupancy</h3>
+                <div className="space-y-3">
+                  {stats.sections?.map((s: any) => {
+                    const pct = s.capacity > 0 ? Math.round((s.currentOccupancy / s.capacity) * 100) : 0;
+                    return (
+                      <div key={s.name}>
+                        <div className="flex justify-between text-xs mb-1">
+                          <span className="text-[#A3A6AB]">{s.name}</span>
+                          <span className="text-white font-medium">{s.currentOccupancy}/{s.capacity}</span>
+                        </div>
+                        <div className="h-2 rounded-full overflow-hidden bg-[#2A2C30]">
+                          <div className="h-full rounded-full transition-all duration-500 bg-[#F0323C]" style={{ width: `${pct}%` }} />
+                        </div>
                       </div>
-                      <div className="h-2 rounded-full overflow-hidden bg-[#2A2C30]">
-                        <div className="h-full rounded-full transition-all duration-500 bg-[#F0323C]" style={{ width: `${pct}%` }} />
-                      </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })}
+                </div>
               </div>
-            </div>
           </motion.div>
         )}
 
@@ -448,7 +452,7 @@ export default function AdminDashboard() {
 
               <div className="flex items-center gap-1.5 w-full sm:w-auto overflow-x-auto pb-1 sm:pb-0">
                 <Filter size={14} className="text-[#A3A6AB] mr-1 shrink-0" />
-                {['ALL', 'PAID', 'REFUNDED', 'PENDING'].map((st) => (
+                {['ALL', 'PAID', 'MEMBERSHIP', 'REFUNDED', 'PENDING'].map((st) => (
                   <button
                     key={st}
                     onClick={() => setPaymentStatusFilter(st)}
@@ -487,6 +491,7 @@ export default function AdminDashboard() {
                         <th className="py-3.5 px-4 font-semibold">Member</th>
                         <th className="py-3.5 px-4 font-semibold">Type</th>
                         <th className="py-3.5 px-4 font-semibold">Amount</th>
+                        <th className="py-3.5 px-4 font-semibold">Method / Plan</th>
                         <th className="py-3.5 px-4 font-semibold">Coupon</th>
                         <th className="py-3.5 px-4 font-semibold">Status</th>
                         <th className="py-3.5 px-4 font-semibold">Date & Time</th>
@@ -519,6 +524,23 @@ export default function AdminDashboard() {
                               <span className="font-bold text-white font-mono">₹{p.finalAmount ?? p.amount}</span>
                               {p.discount > 0 && (
                                 <span className="text-[10px] text-[#34D399] ml-1.5">(-₹{p.discount})</span>
+                              )}
+                            </td>
+                            <td className="py-3.5 px-4">
+                              {p.method === 'MEMBERSHIP' ? (
+                                <span className="text-[11px] px-2 py-0.5 rounded font-semibold bg-[#34D399]/10 text-[#34D399] border border-[#34D399]/30">
+                                  MEMBERSHIP{p.membershipTier ? ` (${p.membershipTier})` : ''}
+                                </span>
+                              ) : Number(p.membershipDiscount) > 0 ? (
+                                <span className="text-xs font-mono text-[#34D399]">
+                                  -₹{Number(p.membershipDiscount)}
+                                  {p.membershipTier ? ` (${p.membershipTier})` : ''}
+                                </span>
+                              ) : (
+                                <span className="text-xs font-mono text-[#A3A6AB]">
+                                  {p.method || 'UPI'}
+                                  {p.membershipTier ? ` (${p.membershipTier})` : ''}
+                                </span>
                               )}
                             </td>
                             <td className="py-3.5 px-4">
@@ -614,29 +636,29 @@ export default function AdminDashboard() {
                           )}
                           {b.payment && (
                             <span
-                              className={`text-xs font-mono font-semibold px-2.5 py-0.5 rounded border ${
-                                b.payment.status === 'REFUNDED'
-                                  ? 'text-[#FBBF24] bg-[#FBBF24]/10 border-[#FBBF24]/30'
-                                  : 'text-[#34D399] bg-[#34D399]/10 border-[#34D399]/20'
-                              }`}
+                              className={`text-xs font-mono font-semibold px-2.5 py-0.5 rounded border ${b.payment.status === 'REFUNDED'
+                                ? 'text-[#FBBF24] bg-[#FBBF24]/10 border-[#FBBF24]/30'
+                                : 'text-[#34D399] bg-[#34D399]/10 border-[#34D399]/20'
+                                }`}
                             >
                               {b.payment.status === 'REFUNDED' ? 'REFUNDED ' : ''}₹{b.payment.finalAmount} ({b.payment.method})
                             </span>
                           )}
-                          <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${isConfirmed
-                            ? 'bg-[#34D399]/15 text-[#34D399] border border-[#34D399]/30'
-                            : isCompleted
-                              ? 'bg-[#A3A6AB]/15 text-[#A3A6AB] border border-[#2A2C30]'
-                              : 'bg-[#FF7A80]/15 text-[#FF7A80] border border-[#FF7A80]/30'
-                            }`}>
-                            {b.status}
-                          </span>
-                        </div>
+                              <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${isConfirmed
+                                ? 'bg-[#34D399]/15 text-[#34D399] border border-[#34D399]/30'
+                                : isCompleted
+                                  ? 'bg-[#A3A6AB]/15 text-[#A3A6AB] border border-[#2A2C30]'
+                                  : 'bg-[#FF7A80]/15 text-[#FF7A80] border border-[#FF7A80]/30'
+                                }`}>
+                                {b.status}
+                              </span>
+                            </div>
                       </div>
-                    );
+                        );
                   })}
-                </div>
-              )}
+                      </div>
+                    )
+                  }
             </div>
           </motion.div>
         )}
