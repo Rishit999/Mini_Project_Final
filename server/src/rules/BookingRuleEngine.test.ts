@@ -27,6 +27,7 @@ import {
 const mockRules = [
   { ruleKey: 'MAX_OUTSTANDING_DUES', ruleValue: '0', isActive: true },
   { ruleKey: 'MAX_BOOKINGS_PER_DAY', ruleValue: '3', isActive: true },
+  { ruleKey: 'MAX_BOOKINGS_PER_WEEK', ruleValue: '10', isActive: true },
   { ruleKey: 'BOOKING_ADVANCE_DAYS', ruleValue: '7', isActive: true },
 ];
 
@@ -60,20 +61,67 @@ describe('BookingRuleEngine — ENGINE 2 + Membership Benefits', () => {
     (prisma.slotBooking.count as any).mockResolvedValue(0);
   });
 
-  it('Rule 1 FAIL — no active membership', async () => {
+  it('Pay-as-you-go PASS — user with no membership is eligible across all zones', async () => {
     (prisma.membership.findFirst as any).mockResolvedValue(null);
+    (prisma.gymSlot.findUnique as any).mockResolvedValue({
+      ...availableSlot,
+      section: { name: 'Weight Training', type: 'WEIGHTS' },
+    });
+    (prisma.slotBooking.findFirst as any).mockResolvedValue(null);
+
     const result = await engine.validate(1, 1);
-    expect(result.eligible).toBe(false);
-    expect(result.failedRule).toBe('ActiveMembershipRule');
+    expect(result.eligible).toBe(true);
+    expect(result.failedRule).toBeUndefined();
   });
 
-  it('Rule 2 FAIL — expired membership', async () => {
-    (prisma.membership.findFirst as any)
-      .mockResolvedValueOnce({ ...activeMembership, status: 'ACTIVE' }) // Rule 1 pass
-      .mockResolvedValueOnce({ ...activeMembership, endDate: new Date('2020-01-01') }); // Rule 2 fail
+  it('Pay-as-you-go PASS — expired membership is treated as pay-as-you-go (not blocked)', async () => {
+    (prisma.membership.findFirst as any).mockResolvedValue({
+      ...activeMembership,
+      tier: 'BASIC',
+      endDate: new Date('2020-01-01'),
+    });
+    // Even Weight Training (normally blocked for active BASIC) is allowed for expired pay-as-you-go
+    (prisma.gymSlot.findUnique as any).mockResolvedValue({
+      ...availableSlot,
+      section: { name: 'Weight Training', type: 'WEIGHTS' },
+    });
+    (prisma.slotBooking.findFirst as any).mockResolvedValue(null);
+
     const result = await engine.validate(1, 1);
-    expect(result.eligible).toBe(false);
-    expect(result.failedRule).toBe('MembershipExpiryRule');
+    expect(result.eligible).toBe(true);
+  });
+
+  it('Pay-as-you-go rules — rejects past dates, enforces global BOOKING_ADVANCE_DAYS and MAX_BOOKINGS_PER_WEEK', async () => {
+    (prisma.membership.findFirst as any).mockResolvedValue(null);
+    (prisma.slotBooking.findFirst as any).mockResolvedValue(null);
+
+    // Past date rejected
+    (prisma.gymSlot.findUnique as any).mockResolvedValue({
+      ...availableSlot,
+      date: addDays(startOfDay(new Date()), -1),
+    });
+    const pastRes = await engine.validate(1, 1);
+    expect(pastRes.eligible).toBe(false);
+    expect(pastRes.failedRule).toBe('AdvanceBookingWindowRule');
+
+    // Beyond global BOOKING_ADVANCE_DAYS (7) rejected
+    (prisma.gymSlot.findUnique as any).mockResolvedValue({
+      ...availableSlot,
+      date: addDays(startOfDay(new Date()), 8),
+    });
+    const advRes = await engine.validate(1, 1);
+    expect(advRes.eligible).toBe(false);
+    expect(advRes.failedRule).toBe('AdvanceBookingWindowRule');
+
+    // Global MAX_BOOKINGS_PER_WEEK enforced
+    (prisma.gymSlot.findUnique as any).mockResolvedValue(availableSlot);
+    (prisma.slotBooking.count as any)
+      .mockResolvedValueOnce(1) // daily count
+      .mockResolvedValueOnce(10); // weekly count === MAX_BOOKINGS_PER_WEEK
+    const weekRes = await engine.validate(1, 1);
+    expect(weekRes.eligible).toBe(false);
+    expect(weekRes.failedRule).toBe('WeeklyBookingLimitRule');
+    expect(weekRes.reason).toContain('10');
   });
 
   it('Rule 3 FAIL — outstanding dues', async () => {

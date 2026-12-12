@@ -9,6 +9,11 @@ import {
   getMemberBenefitsSummary,
   getMonthlyFreeTrainerSessionsUsed,
 } from '../../utils/membershipBenefits.service';
+import {
+  diffCalendarDaysYmd,
+  getLocalCalendarYmd,
+  normalizeSlotCalendarYmd,
+} from '../../utils/slotDate';
 
 const engine = new BookingRuleEngine();
 const DEFAULT_SLOT_PRICE = 200; // In Rs.
@@ -285,6 +290,8 @@ export async function checkout(req: AuthRequest, res: Response) {
     const noteParts: string[] = [];
     if (pricing.slotIncludedInMembership && pricing.membershipTier) {
       noteParts.push(`Included in ${pricing.membershipTier} membership`);
+    } else {
+      noteParts.push('Pay-as-you-go (No membership)');
     }
     noteParts.push(`Section: ${slot.section.name}`);
     if (pricing.freeTrainerSessionUsed) {
@@ -304,6 +311,7 @@ export async function checkout(req: AuthRequest, res: Response) {
           freeTrainerSessionUsed: pricing.freeTrainerSessionUsed,
           status: 'CONFIRMED',
           qrToken,
+          notes: pricing.slotIncludedInMembership ? null : 'Pay-as-you-go (No membership)',
         },
         include: {
           slot: { include: { section: true, trainer: true } },
@@ -471,10 +479,9 @@ export async function cancelBooking(req: AuthRequest, res: Response) {
 
     // Only allow cancelling future bookings
     if (booking.slot?.date) {
-      const slotDate = new Date(booking.slot.date);
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-      if (slotDate < today) {
+      const slotYmd = normalizeSlotCalendarYmd(booking.slot.date);
+      const todayYmd = getLocalCalendarYmd();
+      if (diffCalendarDaysYmd(slotYmd, todayYmd) < 0) {
         res.status(400).json({
           success: false,
           error: 'Cannot cancel past bookings. Only future bookings can be cancelled.',

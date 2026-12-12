@@ -34,6 +34,7 @@ import bookingRoutes from './modules/bookings/booking.routes';
 import gymRoutes from './modules/gym/gym.routes';
 import adminRoutes from './modules/admin/admin.routes';
 import achievementRoutes from './modules/achievements/achievement.routes';
+import { DEFAULT_ROLLING_WINDOW_DAYS, ensureRollingSlots } from './utils/slotGenerator.service';
 
 app.use('/api/auth', authRoutes);
 app.use('/api/members', memberRoutes);
@@ -56,9 +57,30 @@ app.use((err: Error, _req: express.Request, res: express.Response, _next: expres
 });
 
 // ── Start Server ──────────────────────────────────────────────
+const ONE_DAY_MS = 24 * 60 * 60 * 1000;
+
 app.listen(PORT, () => {
   console.log(`\n🏋️  GYMVERSE 3D API running on http://localhost:${PORT}`);
   console.log(`📋  Health check: http://localhost:${PORT}/health\n`);
+
+  if (process.env.NODE_ENV !== 'test') {
+    ensureRollingSlots(DEFAULT_ROLLING_WINDOW_DAYS)
+      .then((created) => {
+        if (created > 0) {
+          console.log(`📅 Generated ${created} rolling gym slots for the next ${DEFAULT_ROLLING_WINDOW_DAYS} days.`);
+        }
+      })
+      .catch((err) => {
+        console.warn('[Slots] Rolling slot generation skipped on startup:', err?.message || err);
+      });
+
+    const dailyTimer = setInterval(() => {
+      ensureRollingSlots(DEFAULT_ROLLING_WINDOW_DAYS).catch((err) => {
+        console.warn('[Slots] Daily rolling slot generation failed:', err?.message || err);
+      });
+    }, ONE_DAY_MS);
+    dailyTimer.unref();
+  }
 });
 
 export default app;

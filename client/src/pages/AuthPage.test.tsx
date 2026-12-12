@@ -17,13 +17,15 @@ vi.mock('../api/auth.api', async () => {
   return {
     authApi: {
       login: (email: string, password: string) => callMock('POST', '/api/auth/login', { email, password }),
+      adminLogin: (email: string, password: string) =>
+        callMock('POST', '/api/auth/admin/login', { email, password }),
       register: (payload: any) => callMock('POST', '/api/auth/register', payload),
       getMe: () => callMock('GET', '/api/auth/me'),
     },
   };
 });
 
-describe('AuthPage — Member & Admin role registration and login', () => {
+describe('AuthPage — Member-only login & registration', () => {
   let consoleErrorSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
@@ -55,20 +57,20 @@ describe('AuthPage — Member & Admin role registration and login', () => {
     );
   }
 
-  it('Register tab shows Member and Admin buttons, Back link returns to choice, and Member registers & logs in to Member Dashboard', async () => {
+  it('does not show Admin demo credentials, account-type cards, or links to /admin/login', () => {
+    renderAuth('/auth');
+
+    expect(screen.queryByText(/admin@gymverse\.com/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Choose your account type to continue/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: /admin/i })).not.toBeInTheDocument();
+    expect(screen.getByText(/demo@gymverse\.com/i)).toBeInTheDocument();
+  });
+
+  it('Register tab goes directly to Member form with no account-type cards and registers a MEMBER', async () => {
     renderAuth('/auth?tab=register');
 
-    expect(screen.getByRole('button', { name: /Member/i })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /Admin/i })).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole('button', { name: /Member/i }));
-    const backBtn = await screen.findByRole('button', { name: /Back/i });
-    expect(backBtn).toBeInTheDocument();
-
-    fireEvent.click(backBtn);
-    await screen.findByRole('button', { name: /Admin/i });
-    fireEvent.click(screen.getByRole('button', { name: /Member/i }));
-    await screen.findByRole('button', { name: /Back/i });
+    expect(screen.queryByText(/Choose your account type to continue/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /Admin/i })).not.toBeInTheDocument();
 
     fireEvent.change(screen.getByPlaceholderText('John'), { target: { value: 'John' } });
     fireEvent.change(screen.getByPlaceholderText('Doe'), { target: { value: 'Ram' } });
@@ -85,62 +87,26 @@ describe('AuthPage — Member & Admin role registration and login', () => {
     });
     expect(useAuthStore.getState().user?.role).toBe('MEMBER');
 
-    const loginRes = getMockResponse('POST', '/api/auth/login', {
-      email: 'johnram3@gmail.com',
+    // Tampered role field in mockData /auth/register still creates MEMBER
+    const tamperedReg = getMockResponse('POST', '/api/auth/register', {
+      role: 'ADMIN',
+      email: 'hacker@test.com',
       password: 'secret123',
+      firstName: 'H',
+      lastName: 'K',
     });
-    expect(loginRes.status).toBe(200);
-    expect(loginRes.data.data.user.role).toBe('MEMBER');
+    expect(tamperedReg.status).toBe(201);
+    expect(tamperedReg.data.data.user.role).toBe('MEMBER');
     expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 
-  it('Admin form has no Admin Access Code field, registers Admin directly, and rejects duplicate email', async () => {
-    renderAuth('/auth?tab=register');
-
-    fireEvent.click(screen.getByRole('button', { name: /Admin/i }));
-    expect(await screen.findByRole('button', { name: /Back/i })).toBeInTheDocument();
-    expect(screen.queryByPlaceholderText(/admin access code/i)).not.toBeInTheDocument();
-
-    const nameInput = screen.getByPlaceholderText('Admin Name') as HTMLInputElement;
-    const emailInput = screen.getByPlaceholderText('admin@example.com') as HTMLInputElement;
-    const passInput = screen.getByPlaceholderText('Min. 6 characters') as HTMLInputElement;
-
-    // Duplicate email (existing admin@gymverse.com) shows error and keeps typed values
-    fireEvent.change(nameInput, { target: { value: 'Alice Boss' } });
-    fireEvent.change(emailInput, { target: { value: 'admin@gymverse.com' } });
-    fireEvent.change(passInput, { target: { value: 'secret123' } });
-    fireEvent.click(screen.getByRole('button', { name: /Create Admin Account/i }));
-
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent('Email already registered');
-    });
-    expect(nameInput.value).toBe('Alice Boss');
-    expect(emailInput.value).toBe('admin@gymverse.com');
-
-    // New admin email succeeds with no access code
-    fireEvent.change(emailInput, { target: { value: 'alice@gymverse.com' } });
-    fireEvent.click(screen.getByRole('button', { name: /Create Admin Account/i }));
-
-    await waitFor(() => {
-      expect(screen.getByText('Admin Dashboard')).toBeInTheDocument();
-    });
-    expect(useAuthStore.getState().user?.role).toBe('ADMIN');
-
-    const loginRes = getMockResponse('POST', '/api/auth/login', {
-      email: 'alice@gymverse.com',
-      password: 'secret123',
-    });
-    expect(loginRes.status).toBe(200);
-    expect(loginRes.data.data.user.role).toBe('ADMIN');
-    expect(consoleErrorSpy).not.toHaveBeenCalled();
-  });
-
-  it('admin@gymverse.com / admin123 logs in to Admin Dashboard and wrong password shows error', async () => {
+  it('rejects ADMIN login on member /auth page and uses generic error for wrong password', async () => {
     renderAuth('/auth');
 
     const emailInput = screen.getByPlaceholderText('you@example.com') as HTMLInputElement;
     const passInput = screen.getByPlaceholderText('••••••••') as HTMLInputElement;
 
+    // Wrong password for admin email returns generic Invalid email or password
     fireEvent.change(emailInput, { target: { value: 'admin@gymverse.com' } });
     fireEvent.change(passInput, { target: { value: 'wrongpass' } });
     fireEvent.click(screen.getByRole('button', { name: /Login to GYMVERSE/i }));
@@ -148,14 +114,24 @@ describe('AuthPage — Member & Admin role registration and login', () => {
     await waitFor(() => {
       expect(screen.getByRole('alert')).toHaveTextContent('Invalid email or password');
     });
-    expect(emailInput.value).toBe('admin@gymverse.com');
 
+    // Valid admin password on member portal instructs user to use admin sign-in page
     fireEvent.change(passInput, { target: { value: 'admin123' } });
     fireEvent.click(screen.getByRole('button', { name: /Login to GYMVERSE/i }));
 
     await waitFor(() => {
-      expect(screen.getByText('Admin Dashboard')).toBeInTheDocument();
+      expect(screen.getByRole('alert')).toHaveTextContent('Please use the admin sign-in page.');
     });
+
+    // Member credentials succeed and navigate to Member Dashboard
+    fireEvent.change(emailInput, { target: { value: 'demo@gymverse.com' } });
+    fireEvent.change(passInput, { target: { value: 'member123' } });
+    fireEvent.click(screen.getByRole('button', { name: /Login to GYMVERSE/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('Member Dashboard')).toBeInTheDocument();
+    });
+    expect(useAuthStore.getState().user?.role).toBe('MEMBER');
     expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 });

@@ -1,4 +1,4 @@
-import { endOfMonth, endOfWeek, startOfDay, startOfMonth, startOfWeek } from 'date-fns';
+import { endOfMonth, startOfMonth } from 'date-fns';
 import prisma from '../config/database';
 import {
   BenefitLimit,
@@ -7,6 +7,12 @@ import {
   MembershipBenefitConfig,
   MembershipTierKey,
 } from '../../../shared/dist/membershipBenefits';
+import {
+  diffCalendarDaysYmd,
+  getLocalCalendarYmd,
+  getUtcWeekBoundsForYmd,
+  normalizeSlotCalendarYmd,
+} from './slotDate';
 
 export interface MemberBenefitsSummary {
   tier: MembershipTierKey | null;
@@ -35,8 +41,9 @@ export async function getMemberActiveMembershipState(memberId: number) {
     return { membership: null, isExpired: false, hasActiveMembership: false };
   }
 
-  const todayStart = startOfDay(new Date());
-  const isExpired = new Date(membership.endDate) < todayStart;
+  const todayYmd = getLocalCalendarYmd();
+  const endYmd = normalizeSlotCalendarYmd(membership.endDate);
+  const isExpired = diffCalendarDaysYmd(endYmd, todayYmd) < 0;
 
   return {
     membership,
@@ -46,8 +53,8 @@ export async function getMemberActiveMembershipState(memberId: number) {
 }
 
 export async function getWeeklyBookingCount(memberId: number, referenceDate = new Date()): Promise<number> {
-  const weekStart = startOfWeek(referenceDate, { weekStartsOn: 1 });
-  const weekEnd = endOfWeek(referenceDate, { weekStartsOn: 1 });
+  const refYmd = getLocalCalendarYmd(referenceDate);
+  const { weekStart, weekEnd } = getUtcWeekBoundsForYmd(refYmd);
 
   return prisma.slotBooking.count({
     where: {
@@ -86,8 +93,8 @@ export async function getEffectiveAdvanceDays(tier?: string | null): Promise<num
   });
   const parsed = advanceRule ? parseInt(advanceRule.ruleValue, 10) : 7;
   const globalAdvanceDays = Number.isFinite(parsed) && parsed > 0 ? parsed : 7;
-  const planDays = getMembershipBenefits(tier)?.advanceBookingDays ?? 7;
-  return Math.max(globalAdvanceDays, planDays);
+  const benefits = getMembershipBenefits(tier);
+  return benefits ? Math.max(globalAdvanceDays, benefits.advanceBookingDays) : globalAdvanceDays;
 }
 
 export async function getMemberBenefitsSummary(memberId: number): Promise<MemberBenefitsSummary> {

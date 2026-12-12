@@ -4,12 +4,19 @@ import { AuthRequest } from '../../middleware/auth.middleware';
 
 export async function getDashboardStats(_req: AuthRequest, res: Response) {
   try {
-    const [totalMembers, activeMembers, todayBookings, totalBookings, revenue, sections] = await Promise.all([
+    const [totalMembers, activeMembers, todayBookings, totalBookings, revenue, refunds, sections] = await Promise.all([
       prisma.member.count(),
       prisma.membership.count({ where: { status: 'ACTIVE' } }),
       prisma.slotBooking.count({ where: { bookedAt: { gte: new Date(new Date().setHours(0, 0, 0, 0)) } } }),
       prisma.slotBooking.count(),
-      prisma.payment.aggregate({ _sum: { amount: true }, where: { status: 'COMPLETED' } }),
+      prisma.payment.aggregate({
+        _sum: { finalAmount: true },
+        where: { status: { in: ['PAID', 'COMPLETED'] }, method: { not: 'MEMBERSHIP' }, finalAmount: { gt: 0 } },
+      }),
+      prisma.payment.aggregate({
+        _sum: { finalAmount: true },
+        where: { status: 'REFUNDED', method: { not: 'MEMBERSHIP' }, finalAmount: { gt: 0 } },
+      }),
       prisma.gymSection.findMany({ select: { name: true, currentOccupancy: true, capacity: true, type: true, color: true } }),
     ]);
 
@@ -25,7 +32,8 @@ export async function getDashboardStats(_req: AuthRequest, res: Response) {
       success: true,
       data: {
         totalMembers, activeMembers, todayBookings, totalBookings,
-        totalRevenue: revenue._sum.amount ?? 0,
+        totalRevenue: Number(revenue._sum.finalAmount ?? 0),
+        refunds: Number(refunds._sum.finalAmount ?? 0),
         sections, weeklyBookings,
       },
     });

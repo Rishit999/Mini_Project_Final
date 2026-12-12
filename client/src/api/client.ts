@@ -20,7 +20,10 @@ apiClient.interceptors.response.use(
   (res) => res,
   (err) => {
     const reqUrl = String(err.config?.url || '');
-    const isAuthAttempt = reqUrl.includes('/auth/login') || reqUrl.includes('/auth/register');
+    const isAuthAttempt =
+      reqUrl.includes('/auth/login') ||
+      reqUrl.includes('/auth/admin/login') ||
+      reqUrl.includes('/auth/register');
 
     const token = useAuthStore.getState().token;
     const isDemoSession = typeof token === 'string' && token.startsWith('jwt-token-');
@@ -28,8 +31,10 @@ apiClient.interceptors.response.use(
 
     // If backend 401 Unauthorized (never reload for Demo Mode tokens or during login/register)
     if (err.response?.status === 401 && !isAuthAttempt && !isDemoSession) {
+      const isAdminPath = typeof window !== 'undefined' && window.location.pathname.startsWith('/admin');
+      const isAdminUser = useAuthStore.getState().user?.role === 'ADMIN';
       useAuthStore.getState().logout();
-      window.location.href = '/auth';
+      window.location.href = isAdminPath || isAdminUser ? '/admin/login' : '/auth';
       return Promise.reject(err);
     }
 

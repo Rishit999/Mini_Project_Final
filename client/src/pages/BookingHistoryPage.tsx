@@ -205,7 +205,12 @@ export default function BookingHistoryPage() {
               const isRefunded = payment?.status === 'REFUNDED';
               const isFreeMembership =
                 payment?.method === 'MEMBERSHIP' ||
-                (payment && Number(payment.finalAmount ?? 0) === 0);
+                (Boolean(payment?.membershipTier) && Number(payment?.finalAmount ?? 0) === 0);
+              const isPayAsYouGo =
+                booking.bookingType === 'PAY_AS_YOU_GO' ||
+                Boolean(payment?.notes?.includes('Pay-as-you-go')) ||
+                Boolean(booking?.notes?.includes('Pay-as-you-go')) ||
+                Boolean(payment && !isFreeMembership && !payment.membershipTier);
 
               return (
                 <motion.div
@@ -224,6 +229,11 @@ export default function BookingHistoryPage() {
                         <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${cfg.badgeClass}`}>
                           {cfg.label}
                         </span>
+                        {isPayAsYouGo && (
+                          <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-[#F0323C]/10 text-[#F0323C] border border-[#F0323C]/30">
+                            Pay-as-you-go
+                          </span>
+                        )}
                         <span className="text-xs text-[#A3A6AB]">#{String(booking.id).padStart(5, '0')}</span>
 
                         {payment && (

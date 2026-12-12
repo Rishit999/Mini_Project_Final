@@ -4,7 +4,7 @@ import { MemoryRouter } from 'react-router-dom';
 import SlotBookingPage from './SlotBookingPage';
 import { useAuthStore } from '../stores/authStore';
 import { saveStoredBookings, saveStoredMembership } from '../api/mockData';
-import { addDays } from 'date-fns';
+import { addDays, format, startOfDay } from 'date-fns';
 
 vi.mock('../components/layout/Navbar', () => ({
   default: () => <nav data-testid="navbar" />,
@@ -105,6 +105,7 @@ describe('SlotBookingPage — Membership Benefits & Free Trainer UI', () => {
 
   beforeEach(() => {
     localStorage.clear();
+    window.scrollTo = vi.fn();
     consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
   });
 
@@ -259,7 +260,54 @@ describe('SlotBookingPage — Membership Benefits & Free Trainer UI', () => {
     expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 
-  it('Expired PREMIUM membership computes isMembershipExpired from endDate and charges trainer fee', async () => {
+  it('New user with no membership: sees Eligible to Book, pay-as-you-go checklist, View plans link, pays Rs. 200 (with coupon), and gets QR', async () => {
+    setupUser('nomem-ui@test.com', null);
+    render(
+      <MemoryRouter>
+        <SlotBookingPage />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText(/No active membership/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /06:00 – 07:00/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Eligible to Book/i)).toBeInTheDocument();
+      expect(screen.getByText(/Pay-as-you-go \(no membership\)/i)).toBeInTheDocument();
+      expect(screen.queryByText(/Plan Benefits Verified/i)).not.toBeInTheDocument();
+      expect(screen.queryByText(/Booking Not Allowed/i)).not.toBeInTheDocument();
+    });
+
+    const viewPlansLink = screen.getByRole('link', { name: /View plans/i });
+    expect(viewPlansLink).toHaveAttribute('href', '/membership');
+
+    fireEvent.click(screen.getByRole('button', { name: /Proceed to Payment/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/Slot Base Fee/i)).toBeInTheDocument();
+      expect(screen.getAllByText('₹200').length).toBeGreaterThanOrEqual(1);
+    });
+
+    // Apply FIT10 (10% of 200 = 20 -> 180)
+    fireEvent.click(screen.getByRole('button', { name: /FIT10/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/You saved/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Pay ₹180/i }));
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('qr-code')).toBeInTheDocument();
+        expect(screen.getByText(/Payment Successful!/i)).toBeInTheDocument();
+      },
+      { timeout: 3000 }
+    );
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  }, 10000);
+
+  it('Expired PREMIUM membership computes isMembershipExpired from endDate and allows pay-as-you-go booking', async () => {
     setupUser('expired-prem@test.com', 'PREMIUM');
     const pastDate = addDays(new Date(), -2).toISOString();
     useAuthStore.setState({
@@ -296,8 +344,89 @@ describe('SlotBookingPage — Membership Benefits & Free Trainer UI', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /06:00 – 07:00/i }));
     await waitFor(() => {
-      expect(screen.getByText(/Membership Expiry Rule/i)).toBeInTheDocument();
+      expect(screen.getByText(/Eligible to Book/i)).toBeInTheDocument();
+      expect(screen.getByText(/Pay-as-you-go \(no membership\)/i)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Proceed to Payment/i })).toBeInTheDocument();
     });
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it('shows empty state "No slots available for this date" when API returns [] and clears selected slot on date change', async () => {
+    const { slotApi } = await import('../api/booking.api');
+    setupUser('date-switch@test.com', 'PREMIUM');
+
+    const today = startOfDay(new Date());
+    const day3 = addDays(today, 3);
+    const day3Str = format(day3, 'yyyy-MM-dd');
+    const day3BtnLabel = new RegExp(`${format(day3, 'EEE').charAt(0)}\\s*${format(day3, 'd')}`);
+
+    const origGetSlots = slotApi.getSlotsByDate;
+    const spy = vi.spyOn(slotApi, 'getSlotsByDate').mockImplementation((date: string, sectionId?: number) => {
+      if (date === day3Str) {
+        return Promise.resolve({ status: 200, data: { success: true, data: [] } } as any);
+      }
+      return origGetSlots(date, sectionId);
+    });
+
+    try {
+      render(
+        <MemoryRouter>
+          <SlotBookingPage />
+        </MemoryRouter>
+      );
+
+      // Select a slot on day 0 -> Eligibility panel appears
+      const firstSlot = await screen.findByRole('button', { name: /06:00 – 07:00/i });
+      fireEvent.click(firstSlot);
+      await waitFor(() => {
+        expect(screen.getByText(/Eligible to Book/i)).toBeInTheDocument();
+      });
+
+      // Click day +3 button -> clears previous selection & shows empty state (no hardcoded INITIAL_SLOTS)
+      const dateButtons = screen.getAllByRole('button').filter((btn) =>
+        day3BtnLabel.test(btn.textContent || '') && btn.textContent?.trim().endsWith(format(day3, 'd'))
+      );
+      fireEvent.click(dateButtons[0]);
+
+      await waitFor(() => {
+        expect(screen.getByText('No slots available for this date')).toBeInTheDocument();
+        expect(screen.queryByText(/Eligible to Book/i)).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: /06:00 – 07:00/i })).not.toBeInTheDocument();
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(consoleErrorSpy).not.toHaveBeenCalled();
+  });
+
+  it('shows error state with Retry button when fetching slots fails', async () => {
+    const { slotApi } = await import('../api/booking.api');
+    setupUser('retry-slots@test.com', 'PREMIUM');
+
+    const origGetSlots = slotApi.getSlotsByDate;
+    const spy = vi
+      .spyOn(slotApi, 'getSlotsByDate')
+      .mockRejectedValueOnce({ response: { data: { error: 'Could not reach slots API' } } })
+      .mockImplementation((date: string, sectionId?: number) => origGetSlots(date, sectionId));
+
+    try {
+      render(
+        <MemoryRouter>
+          <SlotBookingPage />
+        </MemoryRouter>
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText('Could not reach slots API')).toBeInTheDocument();
+      });
+      fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
+
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: /06:00 – 07:00/i })).toBeInTheDocument();
+      });
+    } finally {
+      spy.mockRestore();
+    }
     expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 });

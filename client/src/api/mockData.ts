@@ -5,6 +5,7 @@ import {
   differenceInCalendarDays,
   endOfMonth,
   endOfWeek,
+  format,
   isSameDay,
   startOfDay,
   startOfMonth,
@@ -415,14 +416,46 @@ function parseYmdLocal(dateStr?: string): Date {
   return Number.isNaN(parsed.getTime()) ? startOfDay(new Date()) : startOfDay(parsed);
 }
 
-function countActiveBookingsForSlotId(slotId: number): number {
+function hashString(str: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+function getDeterministicBaseBookedCount(
+  dateYmd: string,
+  tpl: (typeof DEFAULT_SLOTS)[number]
+): number {
+  const h = hashString(`${dateYmd}:${tpl.sectionId}:${tpl.startTime}`);
+  if (tpl.id === 105) {
+    const min = Math.floor(tpl.capacity * 0.55);
+    return min + (h % (tpl.capacity - min + 1));
+  }
+  const min = Math.max(1, Math.floor(tpl.capacity * 0.15));
+  const max = Math.max(min, tpl.capacity - 3);
+  return min + (h % (max - min + 1));
+}
+
+function countActiveBookingsForSlot(slotId: number, targetDateYmd: string, baseStartTime: string, sectionId: number): number {
   const all = getStoredUserBookings();
   let count = 0;
   for (const list of Object.values(all)) {
     if (!Array.isArray(list)) continue;
     for (const b of list) {
-      if (b?.slot?.id === slotId && (b.status === 'CONFIRMED' || b.status === 'PENDING')) {
+      if (b?.status !== 'CONFIRMED' && b?.status !== 'PENDING') continue;
+      if (b?.slot?.id === slotId) {
         count += 1;
+        continue;
+      }
+      if (b?.slot?.date) {
+        const bYmd = format(startOfDay(new Date(b.slot.date)), 'yyyy-MM-dd');
+        const bSectionId = b.slot.section?.id ?? b.slot.sectionId;
+        if (bYmd === targetDateYmd && b.slot.startTime === baseStartTime && bSectionId === sectionId) {
+          count += 1;
+        }
       }
     }
   }
@@ -433,16 +466,18 @@ export function getMockSlotsForDate(dateStr?: string, sectionId?: number) {
   const today = startOfDay(new Date());
   const targetDate = parseYmdLocal(dateStr);
   const dayOffset = differenceInCalendarDays(targetDate, today);
-  if (dayOffset < 0) return [];
+  if (dayOffset < 0 || dayOffset > 30) return [];
 
+  const targetYmd = format(targetDate, 'yyyy-MM-dd');
   const filteredTemplates = sectionId
     ? DEFAULT_SLOTS.filter((s) => s.sectionId === Number(sectionId))
     : DEFAULT_SLOTS;
 
   return filteredTemplates.map((tpl) => {
     const id = dayOffset === 0 ? tpl.id : dayOffset * 1000 + tpl.id;
-    const extraBooked = countActiveBookingsForSlotId(id);
-    const bookedCount = Math.min(tpl.capacity, tpl.bookedCount + extraBooked);
+    const baseBooked = getDeterministicBaseBookedCount(targetYmd, tpl);
+    const extraBooked = countActiveBookingsForSlot(id, targetYmd, tpl.startTime, tpl.sectionId);
+    const bookedCount = Math.min(tpl.capacity, baseBooked + extraBooked);
     return {
       ...tpl,
       id,
@@ -462,8 +497,10 @@ function resolveMockSlotById(slotId: number) {
   if (!tpl) return null;
 
   const targetDate = addDays(startOfDay(new Date()), dayOffset);
-  const extraBooked = countActiveBookingsForSlotId(idNum);
-  const bookedCount = Math.min(tpl.capacity, tpl.bookedCount + extraBooked);
+  const targetYmd = format(targetDate, 'yyyy-MM-dd');
+  const baseBooked = getDeterministicBaseBookedCount(targetYmd, tpl);
+  const extraBooked = countActiveBookingsForSlot(idNum, targetYmd, tpl.startTime, tpl.sectionId);
+  const bookedCount = Math.min(tpl.capacity, baseBooked + extraBooked);
 
   return {
     ...tpl,
@@ -524,7 +561,9 @@ export function getMockBenefitsSummary(email: string) {
   const rulesMap = getRulesMap();
   const parsedAdv = parseInt(rulesMap['BOOKING_ADVANCE_DAYS'] ?? '7', 10);
   const globalAdvanceDays = Number.isFinite(parsedAdv) && parsedAdv > 0 ? parsedAdv : 7;
-  const effectiveAdvanceDays = Math.max(globalAdvanceDays, benefits?.advanceBookingDays ?? 7);
+  const effectiveAdvanceDays = benefits
+    ? Math.max(globalAdvanceDays, benefits.advanceBookingDays)
+    : globalAdvanceDays;
 
   const weeklyBookingsUsed = getMockWeeklyBookingCount(email, now);
   const freeTrainerUsedThisMonth = getMockMonthlyFreeTrainerUsed(email, now);
@@ -552,32 +591,22 @@ export function getMockBenefitsSummary(email: string) {
   };
 }
 
-export function validateMockBooking(email: string, slotId: number): { eligible: boolean; failedRule?: string; reason?: string } {
+export function validateMockBooking(
+  email: string,
+  slotId: number,
+  slotDateOverride?: string
+): { eligible: boolean; failedRule?: string; reason?: string } {
   const rulesMap = getRulesMap();
   const { membership, isExpired } = getMockActiveMembershipState(email);
+  const hasActivePlan = Boolean(membership && !isExpired);
+  const benefits = hasActivePlan && membership ? getMembershipBenefits(membership.tier) : null;
 
-  // 1. Active membership
-  if (!membership) {
-    return {
-      eligible: false,
-      failedRule: 'ActiveMembershipRule',
-      reason: 'You do not have an active membership. Please subscribe to a plan to book slots.',
-    };
-  }
-
-  // 2. Expiry
-  if (isExpired) {
-    return {
-      eligible: false,
-      failedRule: 'MembershipExpiryRule',
-      reason: `Your membership expired on ${new Date(membership.endDate).toLocaleDateString('en-IN')}. Please renew to continue booking.`,
-    };
-  }
+  // 1 & 2. Non-members and expired members are treated as pay-as-you-go (ActiveMembership & Expiry rules pass).
 
   // 3. Outstanding dues
   const maxDues = parseFloat(rulesMap['MAX_OUTSTANDING_DUES'] ?? '0');
-  const dues = Number(membership.outstandingDues ?? 0);
-  if (dues > maxDues) {
+  const dues = Number(membership?.outstandingDues ?? 0);
+  if (membership && dues > maxDues) {
     return {
       eligible: false,
       failedRule: 'OutstandingDuesRule',
@@ -586,7 +615,10 @@ export function validateMockBooking(email: string, slotId: number): { eligible: 
   }
 
   // 4. Slot capacity
-  const slot = resolveMockSlotById(slotId);
+  const resolvedSlot = resolveMockSlotById(slotId);
+  const slot = resolvedSlot && slotDateOverride
+    ? { ...resolvedSlot, date: parseYmdLocal(slotDateOverride).toISOString() }
+    : resolvedSlot;
   if (!slot) {
     return { eligible: false, failedRule: 'SlotCapacityRule', reason: 'The selected slot does not exist.' };
   }
@@ -624,8 +656,8 @@ export function validateMockBooking(email: string, slotId: number): { eligible: 
     };
   }
 
-  // 6. Zone access
-  if (!isZoneAllowedForTier(membership.tier, slot.section)) {
+  // 6. Zone access (only restricted for active plan tiers; pay-as-you-go allows all zones)
+  if (hasActivePlan && membership && !isZoneAllowedForTier(membership.tier, slot.section)) {
     const tier = normalizeTier(membership.tier) || String(membership.tier).toUpperCase();
     return {
       eligible: false,
@@ -637,22 +669,29 @@ export function validateMockBooking(email: string, slotId: number): { eligible: 
     };
   }
 
-  // 7. Advance booking window
+  // 7. Advance booking window (applies to everyone)
   const parsedGlobalAdv = parseInt(rulesMap['BOOKING_ADVANCE_DAYS'] ?? '7', 10);
   const globalAdvanceDays = Number.isFinite(parsedGlobalAdv) && parsedGlobalAdv > 0 ? parsedGlobalAdv : 7;
-  const benefits = getMembershipBenefits(membership.tier);
-  const allowedAdvanceDays = Math.max(globalAdvanceDays, benefits?.advanceBookingDays ?? 7);
+  const allowedAdvanceDays = benefits
+    ? Math.max(globalAdvanceDays, benefits.advanceBookingDays)
+    : globalAdvanceDays;
   const diffDays = differenceInCalendarDays(startOfDay(slotDate), startOfDay(new Date()));
 
   if (diffDays < 0) {
     return { eligible: false, failedRule: 'AdvanceBookingWindowRule', reason: 'Cannot book a slot in the past.' };
   }
   if (diffDays > allowedAdvanceDays) {
-    const tier = benefits?.tier ?? String(membership.tier).toUpperCase();
+    if (benefits) {
+      return {
+        eligible: false,
+        failedRule: 'AdvanceBookingWindowRule',
+        reason: `Your ${benefits.tier} plan allows booking up to ${allowedAdvanceDays} days in advance.`,
+      };
+    }
     return {
       eligible: false,
       failedRule: 'AdvanceBookingWindowRule',
-      reason: `Your ${tier} plan allows booking up to ${allowedAdvanceDays} days in advance.`,
+      reason: `Slots can only be booked up to ${allowedAdvanceDays} days in advance.`,
     };
   }
 
@@ -673,14 +712,23 @@ export function validateMockBooking(email: string, slotId: number): { eligible: 
     }
   }
 
-  // 9. Plan weekly limit
-  if (benefits && benefits.includedBookingsPerWeek !== 'unlimited') {
-    const weeklyCount = getMockWeeklyBookingCount(email, slotDate);
-    if (weeklyCount >= benefits.includedBookingsPerWeek) {
+  // 9. Plan or global weekly limit (Monday to Sunday)
+  const weeklyCount = getMockWeeklyBookingCount(email, slotDate);
+  if (benefits) {
+    if (benefits.includedBookingsPerWeek !== 'unlimited' && weeklyCount >= benefits.includedBookingsPerWeek) {
       return {
         eligible: false,
         failedRule: 'WeeklyBookingLimitRule',
         reason: `You have used all ${benefits.includedBookingsPerWeek} bookings included in your ${benefits.tier} plan this week. Your allowance resets on Monday, or upgrade your plan.`,
+      };
+    }
+  } else {
+    const parsedMaxWeek = parseInt(rulesMap['MAX_BOOKINGS_PER_WEEK'] ?? '10', 10);
+    if (Number.isFinite(parsedMaxWeek) && parsedMaxWeek > 0 && weeklyCount >= parsedMaxWeek) {
+      return {
+        eligible: false,
+        failedRule: 'WeeklyBookingLimitRule',
+        reason: `Weekly booking limit reached (${parsedMaxWeek} bookings per week).`,
       };
     }
   }
@@ -694,16 +742,8 @@ export function getMockResponse(method: string, url: string, data?: any): any {
   // Strip '/api' prefix and query params
   const cleanUrl = url.replace(/^\/api/, '').split('?')[0];
 
-  // Auth: Register
+  // Auth: Register (always creates a MEMBER account; ignores any client-supplied role)
   if (cleanUrl === '/auth/register') {
-    const requestedRole = String(data?.role || 'MEMBER').trim().toUpperCase();
-    if (requestedRole !== 'MEMBER' && requestedRole !== 'ADMIN') {
-      return {
-        status: 400,
-        data: { success: false, error: 'Invalid role selected' },
-      };
-    }
-
     const regEmail = String(data?.email || '').trim().toLowerCase();
     if (!regEmail || !data?.password) {
       return {
@@ -717,42 +757,6 @@ export function getMockResponse(method: string, url: string, data?: any): any {
       regEmail === 'demo@gymverse.com' ||
       regEmail === 'admin@gymverse.com' ||
       registeredUsers.some((u) => u.email.toLowerCase() === regEmail);
-
-    if (requestedRole === 'ADMIN') {
-      if (!data?.name) {
-        return {
-          status: 400,
-          data: { success: false, error: 'Name, email, and password are required' },
-        };
-      }
-      if (isExisting) {
-        return {
-          status: 409,
-          data: { success: false, error: 'Email already registered' },
-        };
-      }
-
-      const newAdmin = {
-        id: Math.floor(Math.random() * 9000) + 1000,
-        email: regEmail,
-        role: 'ADMIN',
-        name: String(data.name).trim(),
-        password: String(data.password),
-      };
-      saveStoredRegisteredUser(newAdmin);
-
-      return {
-        status: 201,
-        data: {
-          success: true,
-          message: 'Admin account created successfully! (Demo Mode)',
-          data: {
-            token: `jwt-token-${regEmail}-${Date.now()}`,
-            user: { id: newAdmin.id, email: newAdmin.email, role: 'ADMIN', name: newAdmin.name },
-          },
-        },
-      };
-    }
 
     if (isExisting) {
       return {
@@ -783,7 +787,7 @@ export function getMockResponse(method: string, url: string, data?: any): any {
         message: 'Registration successful! (Demo Mode)',
         data: {
           token: `jwt-token-${regEmail}-${Date.now()}`,
-          user: { id: newUser.id, email: newUser.email, role: newUser.role },
+          user: { id: newUser.id, email: newUser.email, role: 'MEMBER' },
           member: {
             id: newUser.id,
             firstName: newUser.firstName,
@@ -795,8 +799,9 @@ export function getMockResponse(method: string, url: string, data?: any): any {
     };
   }
 
-  // Auth: Login
-  if (cleanUrl === '/auth/login') {
+  // Auth: Login (role-aware portals)
+  if (cleanUrl === '/auth/login' || cleanUrl === '/auth/admin/login') {
+    const portal = cleanUrl === '/auth/admin/login' ? 'ADMIN' : 'MEMBER';
     const loginEmail = String(data?.email || '').trim().toLowerCase();
     const password = String(data?.password || '');
 
@@ -807,50 +812,71 @@ export function getMockResponse(method: string, url: string, data?: any): any {
       };
     }
 
+    let matchedAccount: {
+      id: number;
+      email: string;
+      role: 'MEMBER' | 'ADMIN';
+      member?: { id: number; firstName: string; lastName: string; phone: string };
+    } | null = null;
+
     if (loginEmail === 'demo@gymverse.com') {
-      if (password !== 'member123') {
-        return { status: 401, data: { success: false, error: 'Invalid email or password' } };
+      if (password === 'member123') {
+        matchedAccount = {
+          id: 2,
+          email: loginEmail,
+          role: 'MEMBER',
+          member: { id: 2, firstName: 'Demo', lastName: 'Member', phone: '+91-9876543210' },
+        };
       }
-      return {
-        status: 200,
-        data: {
-          success: true,
-          data: {
-            token: `jwt-token-${loginEmail}-${Date.now()}`,
-            user: { id: 2, email: loginEmail, role: 'MEMBER' },
-            member: { id: 2, firstName: 'Demo', lastName: 'Member', phone: '+91-9876543210' },
-          },
-        },
-      };
+    } else if (loginEmail === 'admin@gymverse.com') {
+      if (password === 'admin123') {
+        matchedAccount = {
+          id: 1,
+          email: loginEmail,
+          role: 'ADMIN',
+        };
+      }
+    } else {
+      const registeredUsers = getStoredRegisteredUsers();
+      const foundUser = registeredUsers.find((u) => u.email.toLowerCase() === loginEmail);
+      if (foundUser && (foundUser.password === undefined || foundUser.password === password)) {
+        const isAdmin = foundUser.role === 'ADMIN';
+        matchedAccount = {
+          id: foundUser.id,
+          email: loginEmail,
+          role: isAdmin ? 'ADMIN' : 'MEMBER',
+          member: isAdmin
+            ? undefined
+            : {
+                id: foundUser.id,
+                firstName: foundUser.firstName || 'Member',
+                lastName: foundUser.lastName || '',
+                phone: foundUser.phone || '+91-9876543210',
+              },
+        };
+      }
     }
 
-    if (loginEmail === 'admin@gymverse.com') {
-      if (password !== 'admin123') {
-        return { status: 401, data: { success: false, error: 'Invalid email or password' } };
-      }
-      return {
-        status: 200,
-        data: {
-          success: true,
-          data: {
-            token: `jwt-token-${loginEmail}-${Date.now()}`,
-            user: { id: 1, email: loginEmail, role: 'ADMIN' },
-          },
-        },
-      };
-    }
-
-    const registeredUsers = getStoredRegisteredUsers();
-    const foundUser = registeredUsers.find((u) => u.email.toLowerCase() === loginEmail);
-
-    if (!foundUser || (foundUser.password !== undefined && foundUser.password !== password)) {
+    if (!matchedAccount) {
       return {
         status: 401,
         data: { success: false, error: 'Invalid email or password' },
       };
     }
 
-    const isAdmin = foundUser.role === 'ADMIN';
+    if (portal === 'MEMBER' && matchedAccount.role !== 'MEMBER') {
+      return {
+        status: 403,
+        data: { success: false, error: 'Please use the admin sign-in page.' },
+      };
+    }
+
+    if (portal === 'ADMIN' && matchedAccount.role !== 'ADMIN') {
+      return {
+        status: 403,
+        data: { success: false, error: 'Access denied. This page is for authorized staff only.' },
+      };
+    }
 
     return {
       status: 200,
@@ -859,19 +885,11 @@ export function getMockResponse(method: string, url: string, data?: any): any {
         data: {
           token: `jwt-token-${loginEmail}-${Date.now()}`,
           user: {
-            id: foundUser.id,
-            email: loginEmail,
-            role: isAdmin ? 'ADMIN' : 'MEMBER',
-            ...(foundUser.name ? { name: foundUser.name } : {}),
+            id: matchedAccount.id,
+            email: matchedAccount.email,
+            role: matchedAccount.role,
           },
-          member: isAdmin
-            ? undefined
-            : {
-              id: foundUser.id,
-              firstName: foundUser.firstName || 'Member',
-              lastName: foundUser.lastName || '',
-              phone: foundUser.phone || '+91-9876543210',
-            },
+          member: matchedAccount.member,
         },
       },
     };
@@ -1087,7 +1105,7 @@ export function getMockResponse(method: string, url: string, data?: any): any {
   if (cleanUrl.includes('/check-eligibility')) {
     const activeEmail = getActiveUserEmail();
     const slotId = Number(data?.slotId);
-    const validation = validateMockBooking(activeEmail, slotId);
+    const validation = validateMockBooking(activeEmail, slotId, data?.slotDate);
     return {
       status: 200,
       data: {
@@ -1185,7 +1203,7 @@ export function getMockResponse(method: string, url: string, data?: any): any {
     const matchedUser = registeredUsers.find((u) => u.email.toLowerCase() === activeEmail);
     const slotId = Number(data?.slotId) || 101;
 
-    const validation = validateMockBooking(activeEmail, slotId);
+    const validation = validateMockBooking(activeEmail, slotId, data?.slotDate);
     if (!validation.eligible) {
       return {
         status: 422,
@@ -1198,7 +1216,10 @@ export function getMockResponse(method: string, url: string, data?: any): any {
       };
     }
 
-    const matchedSlot = resolveMockSlotById(slotId) || resolveMockSlotById(101)!;
+    const baseResolvedSlot = resolveMockSlotById(slotId) || resolveMockSlotById(101)!;
+    const matchedSlot = data?.slotDate
+      ? { ...baseResolvedSlot, date: parseYmdLocal(data.slotDate).toISOString() }
+      : baseResolvedSlot;
     const memState = getMockActiveMembershipState(activeEmail);
 
     const slotPrice = 200;
@@ -1250,6 +1271,8 @@ export function getMockResponse(method: string, url: string, data?: any): any {
     const noteParts: string[] = [];
     if (pricing.slotIncludedInMembership && pricing.membershipTier) {
       noteParts.push(`Included in ${pricing.membershipTier} membership`);
+    } else {
+      noteParts.push('Pay-as-you-go (No membership)');
     }
     noteParts.push(`Section: ${matchedSlot.section.name}`);
     if (pricing.freeTrainerSessionUsed) {
@@ -1269,6 +1292,8 @@ export function getMockResponse(method: string, url: string, data?: any): any {
       userEmail: activeEmail,
       trainerId: hasTrainerSelected ? Number(data.trainerId) : null,
       freeTrainerSessionUsed: pricing.freeTrainerSessionUsed,
+      bookingType: pricing.slotIncludedInMembership ? 'MEMBERSHIP' : 'PAY_AS_YOU_GO',
+      notes: pricing.slotIncludedInMembership ? undefined : 'Pay-as-you-go (No membership)',
       status: 'CONFIRMED',
       bookedAt: new Date().toISOString(),
       qrToken,
@@ -1352,7 +1377,7 @@ export function getMockResponse(method: string, url: string, data?: any): any {
     const matchedUser = registeredUsers.find((u) => u.email.toLowerCase() === activeEmail);
     const slotId = Number(data?.slotId) || 101;
 
-    const validation = validateMockBooking(activeEmail, slotId);
+    const validation = validateMockBooking(activeEmail, slotId, data?.slotDate);
     if (!validation.eligible) {
       return {
         status: 422,
@@ -1365,7 +1390,10 @@ export function getMockResponse(method: string, url: string, data?: any): any {
       };
     }
 
-    const matchedSlot = resolveMockSlotById(slotId) || resolveMockSlotById(101)!;
+    const baseResolvedSlot = resolveMockSlotById(slotId) || resolveMockSlotById(101)!;
+    const matchedSlot = data?.slotDate
+      ? { ...baseResolvedSlot, date: parseYmdLocal(data.slotDate).toISOString() }
+      : baseResolvedSlot;
     const memState = getMockActiveMembershipState(activeEmail);
     const pricing = calculateSlotPricing({
       baseSlotPrice: 200,
@@ -1384,7 +1412,7 @@ export function getMockResponse(method: string, url: string, data?: any): any {
       : data?.paymentMethod || 'UPI';
     const paymentNotes = pricing.membershipTier
       ? `Included in ${pricing.membershipTier} membership | Section: ${matchedSlot.section.name}`
-      : `Section: ${matchedSlot.section.name}`;
+      : `Pay-as-you-go (No membership) | Section: ${matchedSlot.section.name}`;
 
     const newBooking = {
       id: bookingId,

@@ -258,7 +258,8 @@ export default function MemberDashboard() {
                 </>
               ) : (
                 <div className="text-center py-8">
-                  <p className="text-[#A3A6AB] mb-4">No active membership</p>
+                  <p className="text-[#A3A6AB] mb-1.5">No active membership</p>
+                  <p className="text-xs text-[#A3A6AB]/80 mb-4">You can still book slots and pay per session.</p>
                   <button onClick={() => navigate('/membership')} className="btn-primary">Get Membership</button>
                 </div>
               )}

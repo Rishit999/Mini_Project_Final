@@ -1,6 +1,11 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { addDays, format, startOfDay } from 'date-fns';
-import { getMockResponse, saveStoredBookings, saveStoredMembership } from './mockData';
+import {
+  getMockResponse,
+  saveStoredBookings,
+  saveStoredMembership,
+  saveStoredRules,
+} from './mockData';
 
 function setActiveUser(email: string) {
   localStorage.setItem(
@@ -35,20 +40,160 @@ function setPlan(email: string, tier: string, daysValid = 30) {
 describe('Demo / Mock Mode — Membership Benefits & Free Trainer Flow', () => {
   beforeEach(() => {
     localStorage.clear();
+    // Pin to a Monday so d0..d2 stay inside a single Monday-to-Sunday week
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 7, 10, 0, 0));
   });
 
-  it('No-plan user cannot book slots', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('No-plan user (pay-as-you-go): books any zone, pays slot+trainer-coupon, counts as revenue, cancels with refund', () => {
     const email = 'noplan@test.com';
     setActiveUser(email);
     saveStoredMembership(null, email);
     saveStoredBookings([], email);
 
-    const elig = getMockResponse('POST', '/api/bookings/check-eligibility', { slotId: 102 });
-    expect(elig.data.data.eligible).toBe(false);
-    expect(elig.data.data.failedRule).toBe('ActiveMembershipRule');
+    // Weight Training (101) is eligible for pay-as-you-go
+    const elig = getMockResponse('POST', '/api/bookings/check-eligibility', { slotId: 101 });
+    expect(elig.data.data.eligible).toBe(true);
 
-    const checkout = getMockResponse('POST', '/api/bookings/checkout', { slotId: 102, paymentMethod: 'UPI' });
-    expect(checkout.status).toBe(422);
+    const summaryBefore = getMockResponse('GET', '/api/admin/payments/summary').data.data;
+
+    // Checkout slot (Rs. 200) + Trainer 1 (Rs. 299) = 499; FIT10 = 10% (50) -> 449
+    const checkout = getMockResponse('POST', '/api/bookings/checkout', {
+      slotId: 101,
+      trainerId: 1,
+      couponCode: 'FIT10',
+      paymentMethod: 'UPI',
+    });
+    expect(checkout.status).toBe(201);
+    expect(checkout.data.data.booking.bookingType).toBe('PAY_AS_YOU_GO');
+    expect(checkout.data.data.payment.amount).toBe(499);
+    expect(checkout.data.data.payment.discount).toBe(50);
+    expect(checkout.data.data.payment.finalAmount).toBe(449);
+    expect(checkout.data.data.payment.notes).toContain('Pay-as-you-go');
+
+    const summaryAfterPay = getMockResponse('GET', '/api/admin/payments/summary').data.data;
+    expect(summaryAfterPay.totalRevenue).toBe(summaryBefore.totalRevenue + 449);
+
+    const adminPayments = getMockResponse('GET', '/api/admin/payments').data.data;
+    expect(adminPayments[0].notes).toContain('Pay-as-you-go');
+
+    // Cancelling refunds the paid amount
+    const cancelRes = getMockResponse('PUT', `/api/bookings/${checkout.data.data.booking.id}/cancel`, {
+      reason: 'Change of plans',
+    });
+    expect(cancelRes.status).toBe(200);
+    expect(cancelRes.data.refundedAmount).toBe(449);
+
+    const summaryAfterCancel = getMockResponse('GET', '/api/admin/payments/summary').data.data;
+    expect(summaryAfterCancel.refunds).toBe(summaryBefore.refunds + 449);
+  });
+
+  it('Non-member cannot book a past date and is limited by global MAX_BOOKINGS_PER_WEEK', () => {
+    const email = 'payg-limits@test.com';
+    setActiveUser(email);
+    saveStoredMembership(null, email);
+    saveStoredBookings([], email);
+
+    // Past date check
+    const yesterdayStr = format(addDays(startOfDay(new Date()), -1), 'yyyy-MM-dd');
+    expect(getMockResponse('GET', '/api/slots/by-date', { date: yesterdayStr }).data.data).toEqual([]);
+    const pastElig = getMockResponse('POST', '/api/bookings/check-eligibility', {
+      slotId: 101,
+      slotDate: yesterdayStr,
+    });
+    expect(pastElig.data.data.eligible).toBe(false);
+    expect(pastElig.data.data.failedRule).toBe('AdvanceBookingWindowRule');
+
+    // Enforce global MAX_BOOKINGS_PER_WEEK = 2
+    saveStoredRules([
+      { id: 1, ruleKey: 'MAX_BOOKINGS_PER_DAY', ruleValue: '5', isActive: true },
+      { id: 2, ruleKey: 'MAX_BOOKINGS_PER_WEEK', ruleValue: '2', isActive: true },
+      { id: 3, ruleKey: 'BOOKING_ADVANCE_DAYS', ruleValue: '7', isActive: true },
+      { id: 4, ruleKey: 'MAX_OUTSTANDING_DUES', ruleValue: '0', isActive: true },
+    ]);
+
+    const d0 = getMockResponse('GET', '/api/slots/by-date', { date: format(startOfDay(new Date()), 'yyyy-MM-dd') }).data.data;
+    expect(getMockResponse('POST', '/api/bookings/checkout', { slotId: d0[0].id, paymentMethod: 'UPI' }).status).toBe(201);
+    expect(getMockResponse('POST', '/api/bookings/checkout', { slotId: d0[1].id, paymentMethod: 'UPI' }).status).toBe(201);
+
+    const third = getMockResponse('POST', '/api/bookings/checkout', { slotId: d0[2].id, paymentMethod: 'UPI' });
+    expect(third.status).toBe(422);
+    expect(third.data.failedRule).toBe('WeeklyBookingLimitRule');
+    expect(third.data.reason).toContain('2');
+  });
+
+  it('Expired member is treated as pay-as-you-go (all zones open, charged base slot price, no free trainer)', () => {
+    const email = 'expired-member@test.com';
+    setActiveUser(email);
+    saveStoredMembership(
+      {
+        id: 5,
+        tier: 'BASIC',
+        status: 'ACTIVE',
+        startDate: addDays(new Date(), -40).toISOString(),
+        endDate: addDays(new Date(), -2).toISOString(),
+        monthlyFee: 999,
+        outstandingDues: 0,
+      },
+      email
+    );
+    saveStoredBookings([], email);
+
+    // Weight Training (101) allowed for expired BASIC user because they are pay-as-you-go
+    const elig = getMockResponse('POST', '/api/bookings/check-eligibility', { slotId: 101 });
+    expect(elig.data.data.eligible).toBe(true);
+
+    const checkout = getMockResponse('POST', '/api/bookings/checkout', {
+      slotId: 101,
+      trainerId: 1,
+      paymentMethod: 'CARD',
+    });
+    expect(checkout.status).toBe(201);
+    expect(checkout.data.data.payment.finalAmount).toBe(499);
+    expect(checkout.data.data.payment.freeTrainerSessionUsed).toBe(false);
+    expect(checkout.data.data.booking.bookingType).toBe('PAY_AS_YOU_GO');
+  });
+
+  it('Deterministic per-date slots: each date has its own booked counts, remains stable on reload, and Wednesday booking only affects Wednesday', () => {
+    const email = 'perdate@test.com';
+    setActiveUser(email);
+    setPlan(email, 'PREMIUM');
+    saveStoredBookings([], email);
+
+    const tueSlots1 = getMockResponse('GET', '/api/slots/by-date', { date: '2026-12-08' }).data.data;
+    const wedSlots1 = getMockResponse('GET', '/api/slots/by-date', { date: '2026-12-09' }).data.data;
+    const thuSlots1 = getMockResponse('GET', '/api/slots/by-date', { date: '2026-12-10' }).data.data;
+
+    // Reloading Wednesday returns exact same counts
+    const wedSlotsReload = getMockResponse('GET', '/api/slots/by-date', { date: '2026-12-09' }).data.data;
+    expect(wedSlotsReload.map((s: any) => s.bookedCount)).toEqual(wedSlots1.map((s: any) => s.bookedCount));
+
+    // Different dates produce different bookedCount distributions
+    expect(tueSlots1.map((s: any) => s.bookedCount)).not.toEqual(wedSlots1.map((s: any) => s.bookedCount));
+    expect(wedSlots1.map((s: any) => s.bookedCount)).not.toEqual(thuSlots1.map((s: any) => s.bookedCount));
+
+    // Book a slot on Wednesday (2026-12-09)
+    const wedTarget = wedSlots1[0];
+    const checkout = getMockResponse('POST', '/api/bookings/checkout', {
+      slotId: wedTarget.id,
+      paymentMethod: 'MEMBERSHIP',
+    });
+    expect(checkout.status).toBe(201);
+
+    const tueAfter = getMockResponse('GET', '/api/slots/by-date', { date: '2026-12-08' }).data.data;
+    const wedAfter = getMockResponse('GET', '/api/slots/by-date', { date: '2026-12-09' }).data.data;
+    const thuAfter = getMockResponse('GET', '/api/slots/by-date', { date: '2026-12-10' }).data.data;
+
+    expect(wedAfter[0].bookedCount).toBe(wedTarget.bookedCount + 1);
+    expect(tueAfter.map((s: any) => s.bookedCount)).toEqual(tueSlots1.map((s: any) => s.bookedCount));
+    expect(thuAfter.map((s: any) => s.bookedCount)).toEqual(thuSlots1.map((s: any) => s.bookedCount));
+
+    // Past date returns empty
+    expect(getMockResponse('GET', '/api/slots/by-date', { date: '2026-12-06' }).data.data).toEqual([]);
   });
 
   it('BASIC user: Cardio 1..5 free with method MEMBERSHIP, blocked on 6th with Monday message, cancel restores count with no refund', () => {

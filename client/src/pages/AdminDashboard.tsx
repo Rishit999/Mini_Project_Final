@@ -503,6 +503,13 @@ export default function AdminDashboard() {
                           ? `${p.member.firstName} ${p.member.lastName}`
                           : 'Member';
                         const typeLabel = p.type || (p.membershipId || p.membership ? 'Membership Plan' : 'Slot Booking');
+                        const isPayAsYouGo =
+                          !p.membershipId &&
+                          !p.membership &&
+                          p.method !== 'MEMBERSHIP' &&
+                          (p.bookingType === 'PAY_AS_YOU_GO' ||
+                            Boolean(p.notes?.includes('Pay-as-you-go')) ||
+                            !p.membershipTier);
                         const isPaid = p.status === 'PAID' || p.status === 'COMPLETED';
                         const isRefunded = p.status === 'REFUNDED';
 
@@ -516,9 +523,16 @@ export default function AdminDashboard() {
                               <p className="text-[11px] text-[#A3A6AB]">{p.member?.user?.email || 'member@gymverse.com'}</p>
                             </td>
                             <td className="py-3.5 px-4">
-                              <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-[#101113] border border-[#2A2C30] text-[#A3A6AB]">
-                                {typeLabel}
-                              </span>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-[#101113] border border-[#2A2C30] text-[#A3A6AB]">
+                                  {typeLabel}
+                                </span>
+                                {isPayAsYouGo && (
+                                  <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-[#F0323C]/10 text-[#F0323C] border border-[#F0323C]/20">
+                                    Pay-as-you-go
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="py-3.5 px-4">
                               <span className="font-bold text-white font-mono">₹{p.finalAmount ?? p.amount}</span>

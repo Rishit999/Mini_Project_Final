@@ -35,7 +35,11 @@ export default function Navbar() {
 
   const unreadCount = notifications.filter((n) => !n.read).length;
 
-  const handleLogout = () => { logout(); navigate('/'); };
+  const handleLogout = () => {
+    const isAdmin = user?.role === 'ADMIN';
+    logout();
+    navigate(isAdmin ? '/admin/login' : '/');
+  };
   const isActive = (path: string) => location.pathname === path;
 
   // Close notifications on outside click
@@ -56,7 +60,7 @@ export default function Navbar() {
   const links = isAuthenticated
     ? [
         { to: user?.role === 'ADMIN' ? '/admin' : '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
-        { to: '/book', label: 'Book Slot', icon: Calendar },
+        ...(user?.role === 'ADMIN' ? [] : [{ to: '/book', label: 'Book Slot', icon: Calendar }]),
         { to: '/history', label: 'History', icon: History },
         { to: '/occupancy', label: 'Live Gym', icon: Activity },
       ]

@@ -12,6 +12,7 @@
     "test:watch": "vitest",
     "db:migrate": "prisma migrate dev",
     "db:seed": "ts-node prisma/seed.ts",
+    "slots:generate": "ts-node src/scripts/generateSlots.ts",
     "db:studio": "prisma studio",
     "db:reset": "prisma migrate reset"
   },

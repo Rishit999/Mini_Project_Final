@@ -166,4 +166,63 @@ describe('apiClient interceptor — no silent mock fallback for live users', () 
       })
     ).rejects.toMatchObject({ response: { status: 401 } });
   });
+
+  it('redirects live 401 on an admin route to /admin/login and on a member route to /auth', async () => {
+    const handlers = (apiClient.interceptors.response as any).handlers;
+    const rejected = handlers[0].rejected;
+
+    const originalLocation = window.location;
+    let assignedHref = '';
+    let mockPathname = '/admin';
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        get pathname() {
+          return mockPathname;
+        },
+        get href() {
+          return assignedHref;
+        },
+        set href(val: string) {
+          assignedHref = val;
+        },
+      },
+    });
+
+    try {
+      useAuthStore.setState({
+        token: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.admin.sig',
+        user: { id: 1, email: 'admin@gymverse.com', role: 'ADMIN' },
+        isAuthenticated: true,
+      });
+
+      await expect(
+        rejected({
+          config: { method: 'get', url: '/admin/dashboard' },
+          response: { status: 401, data: { success: false, error: 'Invalid or expired token' } },
+        })
+      ).rejects.toBeTruthy();
+      expect(assignedHref).toBe('/admin/login');
+
+      mockPathname = '/dashboard';
+      useAuthStore.setState({
+        token: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.member.sig',
+        user: { id: 2, email: 'demo@gymverse.com', role: 'MEMBER' },
+        isAuthenticated: true,
+      });
+
+      await expect(
+        rejected({
+          config: { method: 'get', url: '/members/2/stats' },
+          response: { status: 401, data: { success: false, error: 'Invalid or expired token' } },
+        })
+      ).rejects.toBeTruthy();
+      expect(assignedHref).toBe('/auth');
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
 });

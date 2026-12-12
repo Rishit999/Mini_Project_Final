@@ -1,5 +1,7 @@
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcryptjs';
+import { addUtcDaysFromYmd, getLocalCalendarYmd } from '../src/utils/slotDate';
+import { DEFAULT_ROLLING_WINDOW_DAYS, STANDARD_TIME_SLOTS } from '../src/utils/slotGenerator.service';
 
 const prisma = new PrismaClient();
 
@@ -27,11 +29,13 @@ async function main() {
 
   // ── Admin User ─────────────────────────────────────────────
   console.log('👤 Seeding admin user...');
-  const adminHash = await bcrypt.hash('admin123', 10);
+  const adminEmail = (process.env.ADMIN_EMAIL || 'admin@gymverse.com').trim().toLowerCase();
+  const adminPassword = process.env.ADMIN_PASSWORD || 'admin123';
+  const adminHash = await bcrypt.hash(adminPassword, 10);
   await prisma.user.upsert({
-    where: { email: 'admin@gymverse.com' },
+    where: { email: adminEmail },
     update: {},
-    create: { email: 'admin@gymverse.com', passwordHash: adminHash, role: 'ADMIN' },
+    create: { email: adminEmail, passwordHash: adminHash, role: 'ADMIN' },
   });
 
   // ── Trainer Users ──────────────────────────────────────────
@@ -162,17 +166,9 @@ async function main() {
 
   // ── Generate Slots for next 31 days (supports VIP 30-day advance window) ──
   console.log('📅 Seeding gym slots...');
-  const timeSlots = [
-    { start: '05:30', end: '06:30' }, { start: '06:30', end: '07:30' },
-    { start: '07:30', end: '08:30' }, { start: '09:00', end: '10:00' },
-    { start: '10:00', end: '11:00' }, { start: '11:00', end: '12:00' },
-    { start: '14:00', end: '15:00' }, { start: '15:00', end: '16:00' },
-    { start: '17:00', end: '18:00' }, { start: '18:00', end: '19:00' },
-    { start: '19:00', end: '20:00' }, { start: '20:00', end: '21:00' },
-  ];
   const trainerMap = [trainers[2], trainers[0], trainers[1], trainers[3]];
 
-  const now = new Date();
+  const todayYmd = getLocalCalendarYmd();
   const slotsToCreate: Array<{
     sectionId: number;
     trainerId: number;
@@ -183,11 +179,11 @@ async function main() {
     bookedCount: number;
   }> = [];
 
-  for (let d = 0; d <= 30; d++) {
-    const slotDate = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate() + d));
+  for (let d = 0; d <= DEFAULT_ROLLING_WINDOW_DAYS; d++) {
+    const slotDate = addUtcDaysFromYmd(todayYmd, d);
 
     for (let si = 0; si < sections.length; si++) {
-      for (const ts of timeSlots) {
+      for (const ts of STANDARD_TIME_SLOTS) {
         slotsToCreate.push({
           sectionId: sections[si].id,
           trainerId: trainerMap[si].id,
@@ -209,7 +205,7 @@ async function main() {
   console.log('\n✅ Seeding complete!');
   console.log('─────────────────────────────────────────');
   console.log('  Demo Member  → demo@gymverse.com / member123');
-  console.log('  Admin        → admin@gymverse.com / admin123');
+  console.log(`  Admin        → ${adminEmail} / ${process.env.ADMIN_PASSWORD ? '********' : 'admin123'}`);
   console.log('  Trainer      → arjun@gymverse.com / trainer123');
   console.log('─────────────────────────────────────────\n');
 }

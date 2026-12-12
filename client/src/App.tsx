@@ -5,6 +5,7 @@ import { useAuthStore } from './stores/authStore';
 import LandingPage from './pages/LandingPage';
 import GymExplorerPage from './pages/GymExplorerPage';
 import AuthPage from './pages/AuthPage';
+import AdminLoginPage from './pages/AdminLoginPage';
 import MemberDashboard from './pages/MemberDashboard';
 import MembershipPage from './pages/MembershipPage';
 import SlotBookingPage from './pages/SlotBookingPage';
@@ -13,10 +14,19 @@ import OccupancyPage from './pages/OccupancyPage';
 import AdminDashboard from './pages/AdminDashboard';
 import GymRulesPage from './pages/GymRulesPage';
 
-function ProtectedRoute({ children, adminOnly = false }: { children: React.ReactNode; adminOnly?: boolean }) {
+function ProtectedRoute({
+  children,
+  adminOnly = false,
+  memberOnly = false,
+}: {
+  children: React.ReactNode;
+  adminOnly?: boolean;
+  memberOnly?: boolean;
+}) {
   const { isAuthenticated, user } = useAuthStore();
-  if (!isAuthenticated) return <Navigate to="/auth" replace />;
+  if (!isAuthenticated) return <Navigate to={adminOnly ? '/admin/login' : '/auth'} replace />;
   if (adminOnly && user?.role !== 'ADMIN') return <Navigate to="/dashboard" replace />;
+  if (memberOnly && user?.role === 'ADMIN') return <Navigate to="/admin" replace />;
   return <>{children}</>;
 }
 
@@ -43,10 +53,11 @@ export default function App() {
         <Route path="/" element={<LandingPage />} />
         <Route path="/explore" element={<GymExplorerPage />} />
         <Route path="/auth" element={<AuthPage />} />
+        <Route path="/admin/login" element={<AdminLoginPage />} />
         <Route path="/rules" element={<GymRulesPage />} />
         <Route path="/dashboard" element={<ProtectedRoute><DashboardDispatcher /></ProtectedRoute>} />
         <Route path="/membership" element={<ProtectedRoute><MembershipPage /></ProtectedRoute>} />
-        <Route path="/book" element={<ProtectedRoute><SlotBookingPage /></ProtectedRoute>} />
+        <Route path="/book" element={<ProtectedRoute memberOnly><SlotBookingPage /></ProtectedRoute>} />
         <Route path="/history" element={<ProtectedRoute><BookingHistoryPage /></ProtectedRoute>} />
         <Route path="/occupancy" element={<ProtectedRoute><OccupancyPage /></ProtectedRoute>} />
         <Route path="/admin" element={<ProtectedRoute adminOnly><AdminDashboard /></ProtectedRoute>} />

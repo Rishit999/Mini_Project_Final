@@ -15,7 +15,7 @@ function isDatabaseUnavailableError(err: unknown): boolean {
   );
 }
 
-export async function login(req: Request, res: Response) {
+async function handlePortalLogin(req: Request, res: Response, portal: 'MEMBER' | 'ADMIN') {
   try {
     const { email, password } = req.body;
     if (!email || !password) {
@@ -34,6 +34,23 @@ export async function login(req: Request, res: Response) {
       return;
     }
 
+    if (portal === 'MEMBER' && user.role !== 'MEMBER') {
+      const msg =
+        user.role === 'ADMIN'
+          ? 'Please use the admin sign-in page.'
+          : 'Access denied. Please use a member account.';
+      res.status(403).json({ success: false, error: msg });
+      return;
+    }
+
+    if (portal === 'ADMIN' && user.role !== 'ADMIN') {
+      res.status(403).json({
+        success: false,
+        error: 'Access denied. This page is for authorized staff only.',
+      });
+      return;
+    }
+
     if (!user.isActive) {
       res.status(403).json({ success: false, error: 'Account is suspended. Contact admin.' });
       return;
@@ -46,11 +63,11 @@ export async function login(req: Request, res: Response) {
       data: {
         token,
         user: { id: user.id, email: user.email, role: user.role },
-        member: user.member,
+        member: portal === 'ADMIN' ? undefined : user.member,
       },
     });
   } catch (err) {
-    console.error('[Auth/login]', err);
+    console.error(`[Auth/${portal.toLowerCase()}Login]`, err);
     if (isDatabaseUnavailableError(err)) {
       res.status(503).json({ success: false, error: 'Database unavailable', code: 'DB_UNAVAILABLE' });
       return;
@@ -59,46 +76,17 @@ export async function login(req: Request, res: Response) {
   }
 }
 
+export async function login(req: Request, res: Response) {
+  return handlePortalLogin(req, res, 'MEMBER');
+}
+
+export async function adminLogin(req: Request, res: Response) {
+  return handlePortalLogin(req, res, 'ADMIN');
+}
+
 export async function register(req: Request, res: Response) {
   try {
-    const requestedRole = String(req.body.role || 'MEMBER').trim().toUpperCase();
-    if (requestedRole !== 'MEMBER' && requestedRole !== 'ADMIN') {
-      res.status(400).json({ success: false, error: 'Invalid role selected' });
-      return;
-    }
-
-    if (requestedRole === 'ADMIN') {
-      const { name, email, password } = req.body;
-      if (!name || !email || !password) {
-        res.status(400).json({ success: false, error: 'Name, email, and password are required' });
-        return;
-      }
-
-      const cleanEmail = String(email).trim().toLowerCase();
-      const existing = await prisma.user.findUnique({ where: { email: cleanEmail } });
-      if (existing) {
-        res.status(409).json({ success: false, error: 'Email already registered' });
-        return;
-      }
-
-      const passwordHash = await bcrypt.hash(password, 12);
-      const user = await prisma.user.create({
-        data: { email: cleanEmail, passwordHash, role: 'ADMIN' },
-      });
-
-      const token = signToken({ userId: user.id, role: 'ADMIN' });
-
-      res.status(201).json({
-        success: true,
-        message: 'Admin account created successfully!',
-        data: {
-          token,
-          user: { id: user.id, email: user.email, role: user.role, name: String(name).trim() },
-        },
-      });
-      return;
-    }
-
+    // Public registration always creates a MEMBER account; ignore any client-supplied role.
     const { email, password, firstName, lastName, phone, dateOfBirth, gender } = req.body;
 
     if (!email || !password || !firstName || !lastName || !phone || !dateOfBirth || !gender) {

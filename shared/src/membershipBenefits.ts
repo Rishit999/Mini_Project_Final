@@ -243,7 +243,7 @@ export function formatWeeklyAllowanceLine(
 export function formatSlotBenefitSummary(tier?: string | null, effectiveAdvanceDays?: number): string {
   const benefits = getMembershipBenefits(tier);
   if (!benefits) {
-    return 'No active membership — subscribe to a plan to book slots.';
+    return 'No active membership — pay-as-you-go (all zones available, ₹200/slot).';
   }
 
   const advDays = effectiveAdvanceDays ?? benefits.advanceBookingDays;
