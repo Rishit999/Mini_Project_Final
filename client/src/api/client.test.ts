@@ -1,10 +1,16 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import apiClient from './client';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import apiClient, { setExplicitDemoMode } from './client';
 import { useAuthStore } from '../stores/authStore';
 
 describe('apiClient interceptor — no silent mock fallback for live users', () => {
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
+    setExplicitDemoMode(false);
+  });
+
+  afterEach(() => {
+    setExplicitDemoMode(false);
   });
 
   it('rejects 500 and 404 Express errors for a logged-in live user instead of returning mock data', async () => {
@@ -72,18 +78,18 @@ describe('apiClient interceptor — no silent mock fallback for live users', () 
     expect(useAuthStore.getState().token).toBe('jwt-token-demo@gymverse.com-123');
   });
 
-  it('register -> memberships (401 from Express) -> login -> stats (401 from Express) works seamlessly in Demo Mode when MySQL is stopped', async () => {
+  it('explicit Demo Mode works seamlessly across register -> memberships -> login -> stats without saving plaintext password', async () => {
     useAuthStore.setState({
       token: null,
       user: null,
       member: null,
       isAuthenticated: false,
     });
+    setExplicitDemoMode(true);
 
     const handlers = (apiClient.interceptors.response as any).handlers;
     const rejected = handlers[0].rejected;
 
-    // 1. Register falls back to Demo Mode on 503 DB_UNAVAILABLE
     const regRes = await rejected({
       config: {
         method: 'post',
@@ -102,9 +108,9 @@ describe('apiClient interceptor — no silent mock fallback for live users', () 
       response: { status: 503, data: { success: false, error: 'Database unavailable', code: 'DB_UNAVAILABLE' } },
     });
     expect(regRes.status).toBe(201);
+    expect(localStorage.getItem('gymverse_mock_registered_users_v2')).not.toContain('password123');
     useAuthStore.getState().setAuth(regRes.data.data.token, regRes.data.data.user, regRes.data.data.member);
 
-    // 2. Navigating to /membership triggers /memberships, Express returns 401 for jwt-token-*; Demo Mode must handle it without logging out
     const memRes = await rejected({
       config: { method: 'get', url: '/memberships' },
       response: { status: 401, data: { success: false, error: 'Invalid or expired token' } },
@@ -112,8 +118,8 @@ describe('apiClient interceptor — no silent mock fallback for live users', () 
     expect(memRes.status).toBe(200);
     expect(useAuthStore.getState().isAuthenticated).toBe(true);
 
-    // 3. Logging out and logging back in with the newly registered user works seamlessly
     useAuthStore.getState().logout();
+    setExplicitDemoMode(true);
     const loginRes = await rejected({
       config: {
         method: 'post',
@@ -125,7 +131,6 @@ describe('apiClient interceptor — no silent mock fallback for live users', () 
     expect(loginRes.status).toBe(200);
     useAuthStore.getState().setAuth(loginRes.data.data.token, loginRes.data.data.user, loginRes.data.data.member);
 
-    // 4. Dashboard stats call with Demo Mode token recovers from Express 401
     const statsRes = await rejected({
       config: { method: 'get', url: `/members/${loginRes.data.data.member.id}/stats` },
       response: { status: 401, data: { success: false, error: 'Invalid or expired token' } },
@@ -134,37 +139,49 @@ describe('apiClient interceptor — no silent mock fallback for live users', () 
     expect(useAuthStore.getState().isAuthenticated).toBe(true);
   });
 
-  it('falls back to Demo Mode on /auth/login when Express returns 503/500 (MySQL/XAMPP stopped), but not on 401', async () => {
+  it('U12: live /auth/register and /auth/login reject on 503 DB_UNAVAILABLE without falling back to Demo Mode or saving password', async () => {
     useAuthStore.setState({
       token: null,
       user: null,
       isAuthenticated: false,
     });
+    setExplicitDemoMode(false);
 
     const handlers = (apiClient.interceptors.response as any).handlers;
     const rejected = handlers[0].rejected;
 
-    const demoLoginRes = await rejected({
-      config: {
-        method: 'post',
-        url: '/auth/login',
-        data: JSON.stringify({ email: 'demo@gymverse.com', password: 'member123' }),
-      },
-      response: { status: 503, data: { success: false, error: 'Database unavailable', code: 'DB_UNAVAILABLE' } },
-    });
-    expect(demoLoginRes.status).toBe(200);
-    expect(demoLoginRes.data.data.token).toMatch(/^jwt-token-/);
+    await expect(
+      rejected({
+        config: {
+          method: 'post',
+          url: '/auth/register',
+          data: JSON.stringify({
+            email: 'outage@example.com',
+            password: 'secret-password',
+            firstName: 'Outage',
+            lastName: 'User',
+            phone: '+91-9876543210',
+            dateOfBirth: '2000-01-01',
+            gender: 'MALE',
+          }),
+        },
+        response: { status: 503, data: { success: false, error: 'Database unavailable', code: 'DB_UNAVAILABLE' } },
+      })
+    ).rejects.toMatchObject({ response: { status: 503 } });
+
+    expect(localStorage.getItem('gymverse_mock_registered_users_v2')).toBeNull();
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
 
     await expect(
       rejected({
         config: {
           method: 'post',
           url: '/auth/login',
-          data: JSON.stringify({ email: 'demo@gymverse.com', password: 'wrong' }),
+          data: JSON.stringify({ email: 'demo@gymverse.com', password: 'member123' }),
         },
-        response: { status: 401, data: { success: false, error: 'Invalid email or password' } },
+        response: { status: 503, data: { success: false, error: 'Database unavailable', code: 'DB_UNAVAILABLE' } },
       })
-    ).rejects.toMatchObject({ response: { status: 401 } });
+    ).rejects.toMatchObject({ response: { status: 503 } });
   });
 
   it('redirects live 401 on an admin route to /admin/login and on a member route to /auth', async () => {
@@ -202,7 +219,7 @@ describe('apiClient interceptor — no silent mock fallback for live users', () 
           response: { status: 401, data: { success: false, error: 'Invalid or expired token' } },
         })
       ).rejects.toBeTruthy();
-      expect(assignedHref).toBe('/admin/login');
+      expect(assignedHref).toBe('/auth');
 
       mockPathname = '/dashboard';
       useAuthStore.setState({

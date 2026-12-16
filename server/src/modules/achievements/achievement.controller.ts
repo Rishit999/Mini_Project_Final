@@ -1,6 +1,6 @@
 import { Response } from 'express';
 import prisma from '../../config/database';
-import { AuthRequest } from '../../middleware/auth.middleware';
+import { AuthRequest, hasAdminPermission } from '../../middleware/auth.middleware';
 
 export async function getAchievements(_req: AuthRequest, res: Response) {
   try {
@@ -13,8 +13,11 @@ export async function getAchievements(_req: AuthRequest, res: Response) {
 
 export async function getMemberAchievements(req: AuthRequest, res: Response) {
   try {
-    const memberId = parseInt(String(req.params.memberId));
-    if (req.userRole !== 'ADMIN' && req.memberId !== memberId) {
+    const memberId = Number(req.params.memberId);
+    if (!Number.isInteger(memberId) || memberId <= 0) {
+      res.status(400).json({ success: false, error: 'Invalid memberId' }); return;
+    }
+    if (!hasAdminPermission(req) && req.memberId !== memberId) {
       res.status(403).json({ success: false, error: 'Access denied' }); return;
     }
     const memberAchievements = await prisma.memberAchievement.findMany({

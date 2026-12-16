@@ -1,51 +1,84 @@
 import { Response } from 'express';
 import prisma from '../../config/database';
-import { AuthRequest } from '../../middleware/auth.middleware';
+import { AuthRequest, hasAdminPermission } from '../../middleware/auth.middleware';
 import { getMemberBenefitsSummary } from '../../utils/membershipBenefits.service';
+import { getLocalCalendarYmd, hasSlotEnded, parseToUtcMidnight } from '../../utils/slotDate';
 
 export async function getMembers(_req: AuthRequest, res: Response) {
   try {
+    const todayUtc = parseToUtcMidnight(getLocalCalendarYmd());
     const members = await prisma.member.findMany({
       include: {
         user: { select: { email: true, role: true, isActive: true } },
-        memberships: { where: { status: 'ACTIVE' }, take: 1 },
+        memberships: {
+          where: { status: 'ACTIVE', endDate: { gte: todayUtc } },
+          orderBy: { endDate: 'desc' },
+          take: 1,
+        },
+        payments: {
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+        },
       },
       orderBy: { joinedAt: 'desc' },
     });
-    res.json({ success: true, data: members });
-  } catch (err) {
+    const normalized = members.map((m) => ({
+      ...m,
+      lastPayment: m.payments?.[0]
+        ? {
+            amount: Number(m.payments[0].finalAmount ?? m.payments[0].amount),
+            method: m.payments[0].method,
+            status: m.payments[0].status,
+            date: m.payments[0].createdAt,
+            transactionId: m.payments[0].transactionId,
+          }
+        : null,
+    }));
+    res.json({ success: true, data: normalized });
+  } catch {
     res.status(500).json({ success: false, error: 'Failed to fetch members' });
   }
 }
 
 export async function getMember(req: AuthRequest, res: Response) {
   try {
-    const id = parseInt(String(req.params.id));
-    // Members can only view their own profile; admins can view any
-    if (req.userRole !== 'ADMIN' && req.memberId !== id) {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ success: false, error: 'Invalid member ID' });
+      return;
+    }
+    if (!hasAdminPermission(req) && req.memberId !== id) {
       res.status(403).json({ success: false, error: 'Access denied' });
       return;
     }
     const member = await prisma.member.findUnique({
       where: { id },
       include: {
-        user: { select: { email: true, role: true } },
+        user: { select: { email: true, role: true, isActive: true } },
         memberships: { orderBy: { createdAt: 'desc' } },
         memberAchievements: { include: { achievement: true }, orderBy: { earnedAt: 'desc' } },
       },
     });
-    if (!member) { res.status(404).json({ success: false, error: 'Member not found' }); return; }
+    if (!member) {
+      res.status(404).json({ success: false, error: 'Member not found' });
+      return;
+    }
     res.json({ success: true, data: member });
-  } catch (err) {
+  } catch {
     res.status(500).json({ success: false, error: 'Failed to fetch member' });
   }
 }
 
 export async function updateMember(req: AuthRequest, res: Response) {
   try {
-    const id = parseInt(String(req.params.id));
-    if (req.userRole !== 'ADMIN' && req.memberId !== id) {
-      res.status(403).json({ success: false, error: 'Access denied' }); return;
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ success: false, error: 'Invalid member ID' });
+      return;
+    }
+    if (!hasAdminPermission(req) && req.memberId !== id) {
+      res.status(403).json({ success: false, error: 'Access denied' });
+      return;
     }
     const { firstName, lastName, phone, emergencyContact, address } = req.body;
     const member = await prisma.member.update({
@@ -53,31 +86,60 @@ export async function updateMember(req: AuthRequest, res: Response) {
       data: { firstName, lastName, phone, emergencyContact, address },
     });
     res.json({ success: true, data: member, message: 'Profile updated successfully' });
-  } catch (err) {
+  } catch {
     res.status(500).json({ success: false, error: 'Failed to update member' });
   }
 }
 
 export async function getMemberStats(req: AuthRequest, res: Response) {
   try {
-    const id = parseInt(String(req.params.id));
-    if (req.userRole !== 'ADMIN' && req.memberId !== id) {
-      res.status(403).json({ success: false, error: 'Access denied' }); return;
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      res.status(400).json({ success: false, error: 'Invalid member ID' });
+      return;
     }
-    const [totalBookings, confirmedBookings, completedWorkouts, achievements, activeMembership, benefitsSummary] = await Promise.all([
+    if (!hasAdminPermission(req) && req.memberId !== id) {
+      res.status(403).json({ success: false, error: 'Access denied' });
+      return;
+    }
+
+    const now = new Date();
+    const todayYmd = getLocalCalendarYmd(now);
+    const todayUtc = parseToUtcMidnight(todayYmd);
+
+    const [
+      totalBookings,
+      confirmedBookingsList,
+      completedWorkouts,
+      achievements,
+      activeMembership,
+      benefitsSummary,
+      member,
+    ] = await Promise.all([
       prisma.slotBooking.count({ where: { memberId: id } }),
-      prisma.slotBooking.count({ where: { memberId: id, status: 'CONFIRMED' } }),
+      prisma.slotBooking.findMany({
+        where: { memberId: id, status: 'CONFIRMED', slot: { date: { gte: todayUtc } } },
+        include: { slot: { select: { date: true, endTime: true } } },
+      }),
       prisma.slotBooking.count({ where: { memberId: id, status: 'COMPLETED' } }),
       prisma.memberAchievement.count({ where: { memberId: id } }),
-      prisma.membership.findFirst({ where: { memberId: id, status: 'ACTIVE' }, orderBy: { endDate: 'desc' } }),
+      prisma.membership.findFirst({
+        where: { memberId: id, status: 'ACTIVE', startDate: { lte: todayUtc }, endDate: { gte: todayUtc } },
+        orderBy: { endDate: 'desc' },
+      }),
       getMemberBenefitsSummary(id).catch(() => null),
+      prisma.member.findUnique({ where: { id }, select: { workoutStreak: true, totalXp: true } }),
     ]);
-    const member = await prisma.member.findUnique({ where: { id }, select: { workoutStreak: true, totalXp: true } });
+
+    const upcomingBookings = confirmedBookingsList.filter(
+      (b) => !hasSlotEnded(b.slot.date, b.slot.endTime, now)
+    ).length;
+
     res.json({
       success: true,
       data: {
         totalBookings,
-        upcomingBookings: confirmedBookings,
+        upcomingBookings,
         completedWorkouts,
         achievements,
         workoutStreak: member?.workoutStreak ?? 0,
@@ -86,7 +148,7 @@ export async function getMemberStats(req: AuthRequest, res: Response) {
         benefitsSummary,
       },
     });
-  } catch (err) {
+  } catch {
     res.status(500).json({ success: false, error: 'Failed to fetch stats' });
   }
 }

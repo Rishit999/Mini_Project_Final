@@ -114,7 +114,7 @@ describe('slotDate & rolling slot generation (IST / UTC+05:30 safe)', () => {
     expect(generated).toBe(false);
   });
 
-  it('ensureRollingSlots is idempotent (uses skipDuplicates: true across 31 days x 4 sections x 12 slots)', async () => {
+  it('ensureRollingSlots is idempotent across 31 days x 4 sections x 12 slots on SQLite', async () => {
     (prisma.gymSection.findMany as any).mockResolvedValue([
       { id: 1, type: 'CARDIO', capacity: 30 },
       { id: 2, type: 'WEIGHTS', capacity: 25 },
@@ -127,19 +127,22 @@ describe('slotDate & rolling slot generation (IST / UTC+05:30 safe)', () => {
       { id: 3, specialty: 'Cardio' },
       { id: 4, specialty: 'Personal' },
     ]);
-    (prisma.gymSlot.createMany as any)
-      .mockResolvedValueOnce({ count: 31 * 4 * STANDARD_TIME_SLOTS.length })
-      .mockResolvedValueOnce({ count: 0 });
+    (prisma.gymSlot.findMany as any)
+      .mockResolvedValueOnce([])
+      .mockImplementationOnce(async () => {
+        const callData = (prisma.gymSlot.createMany as any).mock.calls[0]?.[0]?.data || [];
+        return callData;
+      });
+    (prisma.gymSlot.createMany as any).mockResolvedValueOnce({
+      count: 31 * 4 * STANDARD_TIME_SLOTS.length,
+    });
 
     const firstCount = await ensureRollingSlots(30);
     expect(firstCount).toBe(31 * 4 * 12);
-    expect(prisma.gymSlot.createMany).toHaveBeenCalledWith(
-      expect.objectContaining({
-        skipDuplicates: true,
-      })
-    );
+    expect(prisma.gymSlot.createMany).toHaveBeenCalledTimes(1);
 
     const secondCount = await ensureRollingSlots(30);
     expect(secondCount).toBe(0);
+    expect(prisma.gymSlot.createMany).toHaveBeenCalledTimes(1);
   });
 });

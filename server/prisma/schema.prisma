@@ -1,4 +1,4 @@
-// This is your Prisma schema file
+// This is your Prisma schema file (SQLite Edition)
 // ENGINE 1 — DATA AND INTEGRITY
 
 generator client {
@@ -6,26 +6,81 @@ generator client {
 }
 
 datasource db {
-  provider = "mysql"
+  provider = "sqlite"
   url      = env("DATABASE_URL")
 }
 
 // ─────────────────────────────────────────────
-// USERS & AUTH
+// USERS, AUTH & SESSIONS
 // ─────────────────────────────────────────────
 model User {
-  id           Int       @id @default(autoincrement())
-  email        String    @unique @db.VarChar(255)
-  passwordHash String    @map("password_hash") @db.VarChar(255)
-  role         UserRole  @default(MEMBER)
-  isActive     Boolean   @default(true) @map("is_active")
-  createdAt    DateTime  @default(now()) @map("created_at")
-  updatedAt    DateTime  @updatedAt @map("updated_at")
+  id                Int       @id @default(autoincrement())
+  email             String    @unique
+  passwordHash      String    @map("password_hash")
+  role              UserRole  @default(MEMBER)
+  isActive          Boolean   @default(true) @map("is_active")
+  adminGranted      Boolean   @default(false) @map("admin_granted")
+  adminRevoked      Boolean   @default(false) @map("admin_revoked")
+  passwordChangedAt DateTime? @map("password_changed_at")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
 
-  member  Member?
-  trainer Trainer?
+  member              Member?
+  trainer             Trainer?
+  sessions            UserSession[]
+  passwordResetTokens PasswordResetToken[]
+  adminAuditLogs      AdminAuditLog[]
 
   @@map("users")
+}
+
+model UserSession {
+  id             String    @id @default(cuid())
+  userId         Int       @map("user_id")
+  tokenDigest    String    @unique @map("token_digest")
+  rememberMe     Boolean   @default(false) @map("remember_me")
+  expiresAt      DateTime  @map("expires_at")
+  idleExpiresAt  DateTime  @map("idle_expires_at")
+  lastActivityAt DateTime  @default(now()) @map("last_activity_at")
+  revokedAt      DateTime? @map("revoked_at")
+  userAgent      String?   @map("user_agent")
+  ipAddress      String?   @map("ip_address")
+  createdAt      DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("user_sessions")
+}
+
+model PasswordResetToken {
+  id            Int       @id @default(autoincrement())
+  userId        Int       @map("user_id")
+  email         String
+  tokenDigest   String    @unique @map("token_digest")
+  expiresAt     DateTime  @map("expires_at")
+  usedAt        DateTime? @map("used_at")
+  invalidatedAt DateTime? @map("invalidated_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("password_reset_tokens")
+}
+
+model AdminAuditLog {
+  id           Int      @id @default(autoincrement())
+  targetUserId Int      @map("target_user_id")
+  action       String
+  actor        String
+  note         String?
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  targetUser User @relation(fields: [targetUserId], references: [id], onDelete: Cascade)
+
+  @@index([targetUserId])
+  @@map("admin_audit_logs")
 }
 
 enum UserRole {
@@ -38,26 +93,26 @@ enum UserRole {
 // MEMBERS
 // ─────────────────────────────────────────────
 model Member {
-  id               Int       @id @default(autoincrement())
-  userId           Int       @unique @map("user_id")
-  firstName        String    @map("first_name") @db.VarChar(100)
-  lastName         String    @map("last_name") @db.VarChar(100)
-  phone            String    @db.VarChar(20)
-  dateOfBirth      DateTime  @map("date_of_birth") @db.Date
+  id               Int      @id @default(autoincrement())
+  userId           Int      @unique @map("user_id")
+  firstName        String   @map("first_name")
+  lastName         String   @map("last_name")
+  phone            String
+  dateOfBirth      DateTime @map("date_of_birth")
   gender           Gender
-  profilePhoto     String?   @map("profile_photo") @db.VarChar(500)
-  emergencyContact String?   @map("emergency_contact") @db.VarChar(100)
-  address          String?   @db.VarChar(500)
-  workoutStreak    Int       @default(0) @map("workout_streak")
-  totalXp          Int       @default(0) @map("total_xp")
-  joinedAt         DateTime  @default(now()) @map("joined_at")
-  updatedAt        DateTime  @updatedAt @map("updated_at")
+  profilePhoto     String?  @map("profile_photo")
+  emergencyContact String?  @map("emergency_contact")
+  address          String?
+  workoutStreak    Int      @default(0) @map("workout_streak")
+  totalXp          Int      @default(0) @map("total_xp")
+  joinedAt         DateTime @default(now()) @map("joined_at")
+  updatedAt        DateTime @updatedAt @map("updated_at")
 
-  user            User              @relation(fields: [userId], references: [id], onDelete: Cascade)
-  memberships     Membership[]
-  payments        Payment[]
-  slotBookings    SlotBooking[]
-  workoutHistory  WorkoutHistory[]
+  user               User                @relation(fields: [userId], references: [id], onDelete: Cascade)
+  memberships        Membership[]
+  payments           Payment[]
+  slotBookings       SlotBooking[]
+  workoutHistory     WorkoutHistory[]
   memberAchievements MemberAchievement[]
 
   @@map("members")
@@ -77,10 +132,11 @@ model Membership {
   memberId        Int              @map("member_id")
   tier            MembershipTier
   status          MembershipStatus @default(ACTIVE)
-  startDate       DateTime         @map("start_date") @db.Date
-  endDate         DateTime         @map("end_date") @db.Date
-  monthlyFee      Decimal          @map("monthly_fee") @db.Decimal(10, 2)
-  outstandingDues Decimal          @default(0) @map("outstanding_dues") @db.Decimal(10, 2)
+  startDate       DateTime         @map("start_date")
+  endDate         DateTime         @map("end_date")
+  monthlyFee      Decimal          @map("monthly_fee")
+  durationMonths  Int              @default(1) @map("duration_months")
+  outstandingDues Decimal          @default(0) @map("outstanding_dues")
   autoRenew       Boolean          @default(false) @map("auto_renew")
   features        Json?
   createdAt       DateTime         @default(now()) @map("created_at")
@@ -114,26 +170,29 @@ model Payment {
   memberId               Int           @map("member_id")
   membershipId           Int?          @map("membership_id")
   bookingId              Int?          @map("booking_id")
-  amount                 Decimal       @db.Decimal(10, 2)
-  membershipDiscount     Decimal       @default(0) @map("membership_discount") @db.Decimal(10, 2)
-  membershipTier         String?       @map("membership_tier") @db.VarChar(20)
+  amount                 Decimal
+  membershipDiscount     Decimal       @default(0) @map("membership_discount")
+  membershipTier         String?       @map("membership_tier")
   freeTrainerSessionUsed Boolean       @default(false) @map("free_trainer_session_used")
-  discount               Decimal       @default(0) @db.Decimal(10, 2)
-  couponCode             String?       @map("coupon_code") @db.VarChar(50)
-  couponId      Int?          @map("coupon_id")
-  finalAmount   Decimal       @default(0) @map("final_amount") @db.Decimal(10, 2)
-  method        PaymentMethod @default(UPI)
-  status        PaymentStatus @default(PAID)
-  transactionId String?       @unique @map("transaction_id") @db.VarChar(100)
-  reference     String?       @db.VarChar(255)
-  notes         String?       @db.VarChar(500)
-  paidAt        DateTime      @default(now()) @map("paid_at")
-  createdAt     DateTime      @default(now()) @map("created_at")
+  discount               Decimal       @default(0)
+  couponCode             String?       @map("coupon_code")
+  couponId               Int?          @map("coupon_id")
+  finalAmount            Decimal       @default(0) @map("final_amount")
+  method                 PaymentMethod @default(UPI)
+  status                 PaymentStatus @default(PAID)
+  transactionId          String?       @unique @map("transaction_id")
+  reference              String?
+  notes                  String?
+  paidAt                 DateTime      @default(now()) @map("paid_at")
+  refundAmount           Decimal?      @map("refund_amount")
+  refundedAt             DateTime?     @map("refunded_at")
+  isTest                 Boolean       @default(false) @map("is_test")
+  createdAt              DateTime      @default(now()) @map("created_at")
 
-  member     Member      @relation(fields: [memberId], references: [id])
-  membership Membership? @relation(fields: [membershipId], references: [id])
+  member     Member       @relation(fields: [memberId], references: [id])
+  membership Membership?  @relation(fields: [membershipId], references: [id], onDelete: SetNull)
   booking    SlotBooking? @relation(fields: [bookingId], references: [id])
-  coupon     Coupon?     @relation(fields: [couponId], references: [id])
+  coupon     Coupon?      @relation(fields: [couponId], references: [id])
 
   @@map("payments")
 }
@@ -152,7 +211,9 @@ enum PaymentStatus {
   PAID
   COMPLETED
   FAILED
+  REFUND_PENDING
   REFUNDED
+  REFUND_FAILED
 }
 
 // ─────────────────────────────────────────────
@@ -160,9 +221,9 @@ enum PaymentStatus {
 // ─────────────────────────────────────────────
 model Coupon {
   id           Int          @id @default(autoincrement())
-  code         String       @unique @db.VarChar(50)
+  code         String       @unique
   discountType DiscountType @default(PERCENT) @map("discount_type")
-  value        Decimal      @db.Decimal(10, 2)
+  value        Decimal
   validFrom    DateTime     @default(now()) @map("valid_from")
   validTo      DateTime     @map("valid_to")
   active       Boolean      @default(true)
@@ -185,12 +246,12 @@ enum DiscountType {
 // ─────────────────────────────────────────────
 model GymSection {
   id               Int         @id @default(autoincrement())
-  name             String      @db.VarChar(100)
+  name             String
   type             SectionType
-  description      String      @db.VarChar(1000)
+  description      String
   capacity         Int
   currentOccupancy Int         @default(0) @map("current_occupancy")
-  color            String      @db.VarChar(20)
+  color            String
   positionX        Float       @default(0) @map("position_x")
   positionY        Float       @default(0) @map("position_y")
   positionZ        Float       @default(0) @map("position_z")
@@ -215,14 +276,14 @@ enum SectionType {
 // GYM EQUIPMENT
 // ─────────────────────────────────────────────
 model GymEquipment {
-  id          Int              @id @default(autoincrement())
-  sectionId   Int              @map("section_id")
-  name        String           @db.VarChar(100)
-  brand       String?          @db.VarChar(100)
-  quantity    Int              @default(1)
-  status      EquipmentStatus  @default(OPERATIONAL)
-  purchasedAt DateTime?        @map("purchased_at") @db.Date
-  notes       String?          @db.VarChar(500)
+  id          Int             @id @default(autoincrement())
+  sectionId   Int             @map("section_id")
+  name        String
+  brand       String?
+  quantity    Int             @default(1)
+  status      EquipmentStatus @default(OPERATIONAL)
+  purchasedAt DateTime?       @map("purchased_at")
+  notes       String?
 
   section GymSection @relation(fields: [sectionId], references: [id])
 
@@ -239,16 +300,16 @@ enum EquipmentStatus {
 // TRAINERS
 // ─────────────────────────────────────────────
 model Trainer {
-  id           Int           @id @default(autoincrement())
-  userId       Int           @unique @map("user_id")
-  name         String        @db.VarChar(100)
-  specialty    String        @db.VarChar(255)
-  bio          String?       @db.VarChar(1000)
-  photo        String?       @db.VarChar(500)
-  pricePerSlot Decimal       @default(299.00) @map("price_per_slot") @db.Decimal(10, 2)
-  rating       Decimal       @default(5.0) @db.Decimal(2, 1)
-  experience   Int           @default(0)
-  isActive     Boolean       @default(true) @map("is_active")
+  id           Int     @id @default(autoincrement())
+  userId       Int     @unique @map("user_id")
+  name         String
+  specialty    String
+  bio          String?
+  photo        String?
+  pricePerSlot Decimal @default(299.00) @map("price_per_slot")
+  rating       Decimal @default(5.0)
+  experience   Int     @default(0)
+  isActive     Boolean @default(true) @map("is_active")
 
   user     User          @relation(fields: [userId], references: [id])
   slots    GymSlot[]
@@ -264,9 +325,9 @@ model GymSlot {
   id          Int        @id @default(autoincrement())
   sectionId   Int        @map("section_id")
   trainerId   Int?       @map("trainer_id")
-  date        DateTime   @db.Date
-  startTime   String     @map("start_time") @db.VarChar(5)
-  endTime     String     @map("end_time") @db.VarChar(5)
+  date        DateTime
+  startTime   String     @map("start_time")
+  endTime     String     @map("end_time")
   capacity    Int
   bookedCount Int        @default(0) @map("booked_count")
   status      SlotStatus @default(AVAILABLE)
@@ -296,19 +357,37 @@ model SlotBooking {
   trainerId              Int?          @map("trainer_id")
   freeTrainerSessionUsed Boolean       @default(false) @map("free_trainer_session_used")
   status                 BookingStatus @default(CONFIRMED)
-  bookedAt    DateTime      @default(now()) @map("booked_at")
-  qrToken     String?       @unique @map("qr_token") @db.VarChar(500)
-  checkedInAt DateTime?     @map("checked_in_at")
-  notes       String?       @db.VarChar(500)
+  activeBookingKey       String?       @unique @map("active_booking_key")
+  bookedAt               DateTime      @default(now()) @map("booked_at")
+  qrToken                String?       @unique @map("qr_token")
+  checkedInAt            DateTime?     @map("checked_in_at")
+  checkedOutAt           DateTime?     @map("checked_out_at")
+  cancelReason           String?       @map("cancel_reason")
+  notes                  String?
 
   member   Member    @relation(fields: [memberId], references: [id])
   slot     GymSlot   @relation(fields: [slotId], references: [id])
   trainer  Trainer?  @relation(fields: [trainerId], references: [id])
   payments Payment[]
 
-  // ENGINE 1: DB constraint — one booking per member per slot
-  @@unique([memberId, slotId])
+  // ENGINE 1: DB constraint — at most one active/completed booking per member per slot (NULL when CANCELLED)
+  @@index([memberId, slotId])
+  @@index([slotId])
   @@map("slot_bookings")
+}
+
+model IdempotencyRecord {
+  id           Int      @id @default(autoincrement())
+  memberId     Int      @map("member_id")
+  scope        String
+  key          String
+  requestHash  String   @map("request_hash")
+  statusCode   Int      @map("status_code")
+  responseJson Json     @map("response_json")
+  createdAt    DateTime @default(now()) @map("created_at")
+
+  @@unique([memberId, scope, key])
+  @@map("idempotency_records")
 }
 
 enum BookingStatus {
@@ -324,9 +403,9 @@ enum BookingStatus {
 // ─────────────────────────────────────────────
 model GymRule {
   id          Int      @id @default(autoincrement())
-  ruleKey     String   @unique @map("rule_key") @db.VarChar(100)
-  ruleValue   String   @map("rule_value") @db.VarChar(255)
-  description String   @db.VarChar(500)
+  ruleKey     String   @unique @map("rule_key")
+  ruleValue   String   @map("rule_value")
+  description String
   isActive    Boolean  @default(true) @map("is_active")
   updatedAt   DateTime @updatedAt @map("updated_at")
 
@@ -337,13 +416,13 @@ model GymRule {
 // WORKOUT HISTORY
 // ─────────────────────────────────────────────
 model WorkoutHistory {
-  id          Int      @id @default(autoincrement())
-  memberId    Int      @map("member_id")
-  sectionType String   @map("section_type") @db.VarChar(50)
-  duration    Int
-  caloriesBurned Int?  @map("calories_burned")
-  notes       String?  @db.VarChar(500)
-  loggedAt    DateTime @default(now()) @map("logged_at")
+  id             Int      @id @default(autoincrement())
+  memberId       Int      @map("member_id")
+  sectionType    String   @map("section_type")
+  duration       Int
+  caloriesBurned Int?     @map("calories_burned")
+  notes          String?
+  loggedAt       DateTime @default(now()) @map("logged_at")
 
   member Member @relation(fields: [memberId], references: [id])
 
@@ -355,12 +434,12 @@ model WorkoutHistory {
 // ─────────────────────────────────────────────
 model Achievement {
   id          Int                 @id @default(autoincrement())
-  name        String              @db.VarChar(100)
-  description String              @db.VarChar(500)
-  icon        String              @db.VarChar(10)
+  name        String
+  description String
+  icon        String
   category    AchievementCategory
   xpReward    Int                 @map("xp_reward")
-  condition   String              @db.VarChar(255)
+  condition   String
   isActive    Boolean             @default(true) @map("is_active")
 
   memberAchievements MemberAchievement[]

@@ -4,7 +4,7 @@ vi.mock('../../config/database', () => ({
   default: {
     membership: { findFirst: vi.fn() },
     slotBooking: { count: vi.fn() },
-    gymRule: { findFirst: vi.fn() },
+    gymRule: { findFirst: vi.fn(), findMany: vi.fn().mockResolvedValue([]) },
   },
 }));
 

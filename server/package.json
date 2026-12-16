@@ -7,14 +7,17 @@
     "dev": "nodemon",
     "build": "tsc -p ../shared/tsconfig.json && tsc",
     "start": "node dist/index.js",
+    "setup": "ts-node src/scripts/setupDb.ts",
     "pretest": "tsc -p ../shared/tsconfig.json",
     "test": "vitest run",
     "test:watch": "vitest",
     "db:migrate": "prisma migrate dev",
+    "db:deploy": "prisma migrate deploy",
     "db:seed": "ts-node prisma/seed.ts",
     "slots:generate": "ts-node src/scripts/generateSlots.ts",
     "db:studio": "prisma studio",
-    "db:reset": "prisma migrate reset"
+    "db:reset": "prisma migrate reset",
+    "mail:verify": "ts-node src/scripts/verifyMail.ts"
   },
   "dependencies": {
     "@prisma/client": "^6.0.0",
@@ -24,6 +27,7 @@
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "jsonwebtoken": "^9.0.2",
+    "nodemailer": "^10.6.6",
     "qrcode": "^1.5.4",
     "zod": "^3.24.1"
   },
@@ -33,11 +37,12 @@
     "@types/express": "^5.0.0",
     "@types/jsonwebtoken": "^9.0.7",
     "@types/node": "^22.10.1",
+    "@types/nodemailer": "^8.0.2",
     "@types/qrcode": "^1.5.5",
     "@types/supertest": "^6.0.2",
     "nodemon": "^3.1.9",
     "prisma": "^6.0.0",
-    "supertest": "^7.0.0",
+    "supertest": "^7.3.2",
     "ts-node": "^10.9.2",
     "typescript": "^5.7.2",
     "vitest": "^2.1.8"

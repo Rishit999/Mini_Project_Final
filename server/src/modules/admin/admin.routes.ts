@@ -11,6 +11,8 @@ import {
   getCoupons,
   createCoupon,
   updateCoupon,
+  updateMemberStatus,
+  reconcileOccupancy,
 } from './admin.controller';
 import { authenticate, requireAdmin } from '../../middleware/auth.middleware';
 
@@ -31,5 +33,8 @@ router.put('/coupons/:id', updateCoupon);
 router.get('/trainers', getTrainers);
 router.post('/trainers', createTrainer);
 router.put('/trainers/:id', updateTrainer);
+
+router.put('/members/:id/status', updateMemberStatus);
+router.post('/occupancy/reconcile', reconcileOccupancy);
 
 export default router;

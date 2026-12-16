@@ -4,13 +4,18 @@
   "description": "GYMVERSE 3D – Immersive Gym Membership and Smart Slot Booking System",
   "private": true,
   "scripts": {
+    "setup": "pnpm --filter shared build && pnpm --filter server setup",
     "dev": "concurrently -n \"SERVER,CLIENT\" -c \"cyan,magenta\" \"pnpm --filter server dev\" \"pnpm --filter client dev\"",
     "build": "pnpm --filter shared build && pnpm --filter server build && pnpm --filter client build",
     "lint": "pnpm --recursive lint",
     "test": "pnpm --filter server test && pnpm --filter client test",
     "db:migrate": "pnpm --filter server db:migrate",
+    "db:deploy": "pnpm --filter server db:deploy",
     "db:seed": "pnpm --filter server db:seed",
-    "db:studio": "pnpm --filter server db:studio"
+    "db:studio": "pnpm --filter server db:studio",
+    "admin:grant": "pnpm --filter server exec ts-node src/scripts/adminAccess.ts grant",
+    "admin:revoke": "pnpm --filter server exec ts-node src/scripts/adminAccess.ts revoke",
+    "mail:verify": "pnpm --filter server mail:verify"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"

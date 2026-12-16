@@ -8,12 +8,15 @@ export const memberApi = {
 
 export const membershipApi = {
   getMemberships: () => apiClient.get('/memberships'),
+  validateCoupon: (data: { code: string; tier: string; durationMonths: number }) =>
+    apiClient.post('/memberships/validate-coupon', data),
   create: (data: {
     tier: string;
     durationMonths: number;
     autoRenew?: boolean;
     couponCode?: string;
     paymentMethod?: string;
+    idempotencyKey?: string;
   }) => apiClient.post('/memberships', data),
   update: (id: number, data: object) => apiClient.put(`/memberships/${id}`, data),
 };
@@ -32,6 +35,9 @@ export const adminApi = {
   createTrainer: (data: object) => apiClient.post('/admin/trainers', data),
   updateTrainer: (id: number, data: object) => apiClient.put(`/admin/trainers/${id}`, data),
   getMembers: () => apiClient.get('/members'),
+  updateMemberStatus: (memberId: number, isActive: boolean) =>
+    apiClient.put(`/admin/members/${memberId}/status`, { isActive }),
+  reconcileOccupancy: () => apiClient.post('/admin/occupancy/reconcile'),
   getPayments: () => apiClient.get('/admin/payments'),
   getPaymentSummary: () => apiClient.get('/admin/payments/summary'),
   getCoupons: () => apiClient.get('/admin/coupons'),

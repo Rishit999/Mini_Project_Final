@@ -10,6 +10,7 @@ import {
   cancelBooking,
   checkEligibility,
   checkin,
+  checkoutVisit,
 } from './booking.controller';
 import { authenticate } from '../../middleware/auth.middleware';
 
@@ -27,5 +28,7 @@ router.get('/', getBookings);
 router.post('/check-eligibility', checkEligibility);
 router.put('/:id/cancel', cancelBooking);
 router.post('/checkin', checkin);
+router.post('/checkout-visit', checkoutVisit);
+router.post('/:id/checkout-visit', checkoutVisit);
 
 export default router;

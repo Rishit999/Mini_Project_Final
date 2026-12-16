@@ -40,7 +40,9 @@ export default function OccupancyPage() {
             </p>
           </div>
           <div className="bg-[#1A1B1E] border border-[#2A2C30] rounded-xl px-5 py-3 text-center shadow-md">
-            <div className="text-3xl font-display font-bold text-[#F0323C]">{data.occupancyRate}%</div>
+            <div className="text-3xl font-display font-bold text-[#F0323C]">
+              {data.occupancyRate === null || data.occupancyRate === undefined ? 'Unavailable' : `${data.occupancyRate}%`}
+            </div>
             <div className="text-xs text-[#A3A6AB]">Total Occupancy</div>
           </div>
         </motion.div>

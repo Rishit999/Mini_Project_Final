@@ -1,25 +1,38 @@
 // ENGINE 2 — BOOKING RULE ENGINE
-// Each rule is a separate class. Rules read their config from gym_rules table
-// and apply membership tier benefits from the shared membershipBenefits config.
+// Evaluates booking eligibility using configurable gym_rules, shared membershipBenefits,
+// gym-timezone wall-clock intervals, and centralized business policy.
 
+import { Prisma } from '@prisma/client';
 import prisma from '../config/database';
 import {
   getMembershipBenefits,
   isZoneAllowedForTier,
   normalizeTier,
 } from '../../../shared/dist/membershipBenefits';
+import { getGymPolicy } from '../../../shared/dist/policyConfig';
 import {
   diffCalendarDaysYmd,
   getLocalCalendarYmd,
   getUtcWeekBoundsForYmd,
+  hasSlotStarted,
+  intervalsOverlap,
   normalizeSlotCalendarYmd,
+  parseTimeHmToMinutes,
   parseToUtcMidnight,
 } from '../utils/slotDate';
+import {
+  getMemberActiveMembershipState,
+  resolveTierWeeklyLimitFromRules,
+} from '../utils/membershipBenefits.service';
+
+export type PrismaDbClient = Prisma.TransactionClient | typeof prisma;
 
 export interface RuleContext {
+  db: PrismaDbClient;
   memberId: number;
   slotId: number;
   rules: Record<string, string>;
+  now: Date;
 }
 
 export interface RuleResult {
@@ -28,22 +41,33 @@ export interface RuleResult {
   reason?: string;
 }
 
-/**
- * Resolve the member's currently active, non-expired membership.
- * Returns null if the member has no plan or their plan's endDate is before today (pay-as-you-go).
- */
-async function findEffectiveActiveMembership(memberId: number) {
-  const membership = await prisma.membership.findFirst({
-    where: { memberId, status: 'ACTIVE' },
-    orderBy: { endDate: 'desc' },
-  });
-  if (!membership) return null;
-  const todayYmd = getLocalCalendarYmd();
-  const endYmd = normalizeSlotCalendarYmd(membership.endDate);
-  if (diffCalendarDaysYmd(endYmd, todayYmd) < 0) {
-    return null;
+function resolveCoverageYmd(slotDate: Date | string, now: Date): string {
+  const policy = getGymPolicy();
+  if (policy.coverageEvaluationDate === 'SESSION_DATE') {
+    return normalizeSlotCalendarYmd(slotDate);
   }
-  return membership;
+  return getLocalCalendarYmd(now);
+}
+
+async function resolveSlotAndMembership(ctx: RuleContext) {
+  const slot = await ctx.db.gymSlot.findUnique({
+    where: { id: ctx.slotId },
+    include: { section: true },
+  });
+  const evalYmd = slot
+    ? resolveCoverageYmd(slot.date, ctx.now)
+    : getLocalCalendarYmd(ctx.now);
+  const memState = await getMemberActiveMembershipState(ctx.memberId, evalYmd, ctx.db);
+  return { slot, memState, evalYmd };
+}
+
+function parseMinutesSafe(timeHm: string | undefined, fallbackMinutes: number): number {
+  if (!timeHm) return fallbackMinutes;
+  try {
+    return parseTimeHmToMinutes(timeHm);
+  } catch {
+    return fallbackMinutes;
+  }
 }
 
 // ─── Base Rule ────────────────────────────────────────────────
@@ -52,20 +76,51 @@ abstract class BookingRule {
   abstract evaluate(ctx: RuleContext): Promise<RuleResult>;
 }
 
-// ─── Rule 1: Active Membership (non-blocking: non-members are pay-as-you-go) ──
+// ─── Rule 1: Active Membership / Suspension / Pay-As-You-Go ──
 class ActiveMembershipRule extends BookingRule {
   readonly name = 'ActiveMembershipRule';
 
-  async evaluate(_ctx: RuleContext): Promise<RuleResult> {
+  async evaluate(ctx: RuleContext): Promise<RuleResult> {
+    const policy = getGymPolicy();
+    const { memState } = await resolveSlotAndMembership(ctx);
+
+    if (policy.blockSuspendedMembershipBookings && memState.isSuspended) {
+      return {
+        passed: false,
+        ruleName: this.name,
+        reason: 'Your membership is currently suspended. Please contact gym administration.',
+      };
+    }
+
+    if (!policy.allowPayAsYouGoForNoOrExpiredPlan && !memState.hasActiveMembership) {
+      return {
+        passed: false,
+        ruleName: this.name,
+        reason: 'An active membership plan is required to book a slot.',
+      };
+    }
+
     return { passed: true, ruleName: this.name };
   }
 }
 
-// ─── Rule 2: Membership Not Expired (non-blocking: expired members are pay-as-you-go) ──
+// ─── Rule 2: Membership Not Expired (non-blocking when pay-as-you-go enabled) ──
 class MembershipExpiryRule extends BookingRule {
   readonly name = 'MembershipExpiryRule';
 
-  async evaluate(_ctx: RuleContext): Promise<RuleResult> {
+  async evaluate(ctx: RuleContext): Promise<RuleResult> {
+    const policy = getGymPolicy();
+    if (policy.allowPayAsYouGoForNoOrExpiredPlan) {
+      return { passed: true, ruleName: this.name };
+    }
+    const { memState } = await resolveSlotAndMembership(ctx);
+    if (memState.isExpired) {
+      return {
+        passed: false,
+        ruleName: this.name,
+        reason: 'Your membership has expired. Renew your plan to book a slot.',
+      };
+    }
     return { passed: true, ruleName: this.name };
   }
 }
@@ -76,8 +131,8 @@ class OutstandingDuesRule extends BookingRule {
 
   async evaluate(ctx: RuleContext): Promise<RuleResult> {
     const maxDues = parseFloat(ctx.rules['MAX_OUTSTANDING_DUES'] ?? '0');
-    const membership = await prisma.membership.findFirst({
-      where: { memberId: ctx.memberId, status: 'ACTIVE' },
+    const membership = await ctx.db.membership.findFirst({
+      where: { memberId: ctx.memberId, status: { in: ['ACTIVE', 'SUSPENDED'] } },
       orderBy: { endDate: 'desc' },
     });
     if (!membership) return { passed: true, ruleName: this.name };
@@ -94,19 +149,25 @@ class OutstandingDuesRule extends BookingRule {
   }
 }
 
-// ─── Rule 4: Slot Has Capacity ────────────────────────────────
+// ─── Rule 4: Slot & Section Active and Has Capacity ───────────
 class SlotCapacityRule extends BookingRule {
   readonly name = 'SlotCapacityRule';
 
   async evaluate(ctx: RuleContext): Promise<RuleResult> {
-    const slot = await prisma.gymSlot.findUnique({ where: { id: ctx.slotId } });
+    const slot = await ctx.db.gymSlot.findUnique({
+      where: { id: ctx.slotId },
+      include: { section: true },
+    });
     if (!slot) {
       return { passed: false, ruleName: this.name, reason: 'The selected slot does not exist.' };
+    }
+    if (!slot.section || !slot.section.isActive) {
+      return { passed: false, ruleName: this.name, reason: 'This gym zone is currently closed or inactive.' };
     }
     if (slot.status === 'CANCELLED') {
       return { passed: false, ruleName: this.name, reason: 'This slot has been cancelled.' };
     }
-    if (slot.bookedCount >= slot.capacity) {
+    if (slot.capacity <= 0 || slot.bookedCount >= slot.capacity) {
       return {
         passed: false,
         ruleName: this.name,
@@ -117,40 +178,78 @@ class SlotCapacityRule extends BookingRule {
   }
 }
 
-// ─── Rule 5: No Conflicting Booking ──────────────────────────
+// ─── Rule 5: No Duplicate or Overlapping Booking ─────────────
 class ConflictingBookingRule extends BookingRule {
   readonly name = 'ConflictingBookingRule';
 
   async evaluate(ctx: RuleContext): Promise<RuleResult> {
-    // Check exact same slot
-    const duplicate = await prisma.slotBooking.findFirst({
-      where: { memberId: ctx.memberId, slotId: ctx.slotId, status: { in: ['CONFIRMED', 'PENDING'] } },
+    const policy = getGymPolicy();
+
+    // Check exact same slot active/completed booking
+    const duplicate = await ctx.db.slotBooking.findFirst({
+      where: {
+        memberId: ctx.memberId,
+        slotId: ctx.slotId,
+        status: { in: ['CONFIRMED', 'PENDING', 'COMPLETED'] },
+      },
     });
     if (duplicate) {
       return { passed: false, ruleName: this.name, reason: 'You have already booked this slot.' };
     }
 
-    // Check time conflict (same date + overlapping time range)
-    const targetSlot = await prisma.gymSlot.findUnique({ where: { id: ctx.slotId } });
+    if (!policy.allowRebookCancelledSlot) {
+      const cancelledPrior = await ctx.db.slotBooking.findFirst({
+        where: {
+          memberId: ctx.memberId,
+          slotId: ctx.slotId,
+          status: 'CANCELLED',
+        },
+      });
+      if (cancelledPrior) {
+        return {
+          passed: false,
+          ruleName: this.name,
+          reason: 'Rebooking a cancelled slot is not allowed under current gym policy.',
+        };
+      }
+    }
+
+    const targetSlot = await ctx.db.gymSlot.findUnique({ where: { id: ctx.slotId } });
     if (!targetSlot) return { passed: true, ruleName: this.name };
 
-    const conflict = await prisma.slotBooking.findFirst({
+    const targetStartMin = parseMinutesSafe(targetSlot.startTime, 0);
+    const targetEndMin = parseMinutesSafe(targetSlot.endTime, targetStartMin + 60);
+
+    const sameDayBookings = await ctx.db.slotBooking.findMany({
       where: {
         memberId: ctx.memberId,
         status: { in: ['CONFIRMED', 'PENDING'] },
         slot: {
           date: targetSlot.date,
-          startTime: targetSlot.startTime,
+        },
+      },
+      include: {
+        slot: {
+          select: { startTime: true, endTime: true, date: true },
         },
       },
     });
+
+    const conflict = sameDayBookings.find((b) => {
+      const exStartMin = parseMinutesSafe(b.slot?.startTime, targetStartMin);
+      const exEndMin = parseMinutesSafe(b.slot?.endTime, exStartMin + 60);
+      return intervalsOverlap(targetStartMin, targetEndMin, exStartMin, exEndMin);
+    });
+
     if (conflict) {
+      const slotYmd = normalizeSlotCalendarYmd(targetSlot.date);
       return {
         passed: false,
         ruleName: this.name,
-        reason: `You already have a booking at ${targetSlot.startTime} on ${new Date(targetSlot.date).toLocaleDateString('en-IN')}. Cancel it first to book this slot.`,
+        reason: `You already have an overlapping booking (${conflict.slot.startTime}–${conflict.slot.endTime}) on ${slotYmd}. Cancel it first to book this slot.`,
       };
     }
+
     return { passed: true, ruleName: this.name };
   }
 }
@@ -160,17 +259,14 @@ class ZoneAccessRule extends BookingRule {
   readonly name = 'ZoneAccessRule';
 
   async evaluate(ctx: RuleContext): Promise<RuleResult> {
-    const [membership, slot] = await Promise.all([
-      findEffectiveActiveMembership(ctx.memberId),
-      prisma.gymSlot.findUnique({ where: { id: ctx.slotId }, include: { section: true } }),
-    ]);
-
-    if (!membership || !slot || !slot.section) {
+    const { slot, memState } = await resolveSlotAndMembership(ctx);
+    if (!memState.hasActiveMembership || !memState.membership || !slot || !slot.section) {
       return { passed: true, ruleName: this.name };
     }
 
-    if (!isZoneAllowedForTier(membership.tier, slot.section)) {
-      const tier = normalizeTier(membership.tier) || String(membership.tier).toUpperCase();
+    if (!isZoneAllowedForTier(memState.membership.tier, slot.section)) {
+      const tier =
+        normalizeTier(memState.membership.tier) || String(memState.membership.tier).toUpperCase();
       const reason =
         tier === 'BASIC'
           ? 'Your BASIC plan includes Cardio Zone only. Upgrade to book this zone.'
@@ -181,31 +277,38 @@ class ZoneAccessRule extends BookingRule {
   }
 }
 
-// ─── Rule 7: Advance Booking Window (applies to everyone) ────
+// ─── Rule 7: Advance Booking Window & Past/Started Session Guard ────
 class AdvanceBookingWindowRule extends BookingRule {
   readonly name = 'AdvanceBookingWindowRule';
 
   async evaluate(ctx: RuleContext): Promise<RuleResult> {
-    const [membership, slot] = await Promise.all([
-      findEffectiveActiveMembership(ctx.memberId),
-      prisma.gymSlot.findUnique({ where: { id: ctx.slotId } }),
-    ]);
-
+    const { slot, memState } = await resolveSlotAndMembership(ctx);
     if (!slot) return { passed: true, ruleName: this.name };
 
     const parsedGlobal = parseInt(ctx.rules['BOOKING_ADVANCE_DAYS'] ?? '7', 10);
     const globalAdvanceDays = Number.isFinite(parsedGlobal) && parsedGlobal > 0 ? parsedGlobal : 7;
-    const benefits = membership ? getMembershipBenefits(membership.tier) : null;
+    const benefits =
+      memState.hasActiveMembership && memState.membership
+        ? getMembershipBenefits(memState.membership.tier)
+        : null;
     const allowedAdvanceDays = benefits
       ? Math.max(globalAdvanceDays, benefits.advanceBookingDays)
       : globalAdvanceDays;
 
-    const todayYmd = getLocalCalendarYmd();
+    const todayYmd = getLocalCalendarYmd(ctx.now);
     const slotYmd = normalizeSlotCalendarYmd(slot.date);
     const diffDays = diffCalendarDaysYmd(slotYmd, todayYmd);
 
     if (diffDays < 0) {
       return { passed: false, ruleName: this.name, reason: 'Cannot book a slot in the past.' };
+    }
+
+    if (diffDays === 0 && hasSlotStarted(slotYmd, slot.startTime, ctx.now)) {
+      return {
+        passed: false,
+        ruleName: this.name,
+        reason: 'This session has already started or passed.',
+      };
     }
 
     if (diffDays > allowedAdvanceDays) {
@@ -232,16 +335,24 @@ class DailyBookingLimitRule extends BookingRule {
   readonly name = 'DailyBookingLimitRule';
 
   async evaluate(ctx: RuleContext): Promise<RuleResult> {
+    const policy = getGymPolicy();
     const parsedMax = parseInt(ctx.rules['MAX_BOOKINGS_PER_DAY'] ?? '3', 10);
     if (!Number.isFinite(parsedMax) || parsedMax <= 0) return { passed: true, ruleName: this.name };
 
-    const slot = await prisma.gymSlot.findUnique({ where: { id: ctx.slotId } });
+    const { slot, memState } = await resolveSlotAndMembership(ctx);
     if (!slot) return { passed: true, ruleName: this.name };
+
+    if (!policy.vipSubjectToDailyLimit && memState.hasActiveMembership) {
+      const tier = normalizeTier(memState.membership?.tier);
+      if (tier === 'VIP') {
+        return { passed: true, ruleName: this.name };
+      }
+    }
 
     const slotYmd = normalizeSlotCalendarYmd(slot.date);
     const slotUtcDate = parseToUtcMidnight(slotYmd);
 
-    const dailyCount = await prisma.slotBooking.count({
+    const dailyCount = await ctx.db.slotBooking.count({
       where: {
         memberId: ctx.memberId,
         status: { in: ['CONFIRMED', 'PENDING', 'COMPLETED'] },
@@ -266,22 +377,26 @@ class WeeklyBookingLimitRule extends BookingRule {
   readonly name = 'WeeklyBookingLimitRule';
 
   async evaluate(ctx: RuleContext): Promise<RuleResult> {
-    const [membership, slot] = await Promise.all([
-      findEffectiveActiveMembership(ctx.memberId),
-      prisma.gymSlot.findUnique({ where: { id: ctx.slotId } }),
-    ]);
-
+    const { slot, memState } = await resolveSlotAndMembership(ctx);
     if (!slot) return { passed: true, ruleName: this.name };
 
-    const benefits = membership ? getMembershipBenefits(membership.tier) : null;
-    if (benefits && benefits.includedBookingsPerWeek === 'unlimited') {
+    const benefits =
+      memState.hasActiveMembership && memState.membership
+        ? getMembershipBenefits(memState.membership.tier)
+        : null;
+
+    const effectivePlanLimit = benefits
+      ? resolveTierWeeklyLimitFromRules(benefits.tier, ctx.rules)
+      : null;
+
+    if (effectivePlanLimit === 'unlimited') {
       return { passed: true, ruleName: this.name };
     }
 
     const slotYmd = normalizeSlotCalendarYmd(slot.date);
     const { weekStart, weekEnd } = getUtcWeekBoundsForYmd(slotYmd);
 
-    const weeklyCount = await prisma.slotBooking.count({
+    const weeklyCount = await ctx.db.slotBooking.count({
       where: {
         memberId: ctx.memberId,
         status: { in: ['CONFIRMED', 'PENDING', 'COMPLETED'] },
@@ -289,13 +404,12 @@ class WeeklyBookingLimitRule extends BookingRule {
       },
     });
 
-    if (benefits) {
-      const limit = benefits.includedBookingsPerWeek as number;
-      if (weeklyCount >= limit) {
+    if (benefits && typeof effectivePlanLimit === 'number') {
+      if (weeklyCount >= effectivePlanLimit) {
         return {
           passed: false,
           ruleName: this.name,
-          reason: `You have used all ${limit} bookings included in your ${benefits.tier} plan this week. Your allowance resets on Monday, or upgrade your plan.`,
+          reason: `You have used all ${effectivePlanLimit} bookings included in your ${benefits.tier} plan this week. Your allowance resets on Monday, or upgrade your plan.`,
         };
       }
       return { passed: true, ruleName: this.name };
@@ -328,12 +442,24 @@ export class BookingRuleEngine {
     new WeeklyBookingLimitRule(),
   ];
 
-  async validate(memberId: number, slotId: number): Promise<{ eligible: boolean; failedRule?: string; reason?: string }> {
-    // Load all active rules from DB
-    const dbRules = await prisma.gymRule.findMany({ where: { isActive: true } });
+  async validate(
+    memberId: number,
+    slotId: number,
+    now: Date = new Date()
+  ): Promise<{ eligible: boolean; failedRule?: string; reason?: string }> {
+    return this.validateWithDb(prisma, memberId, slotId, now);
+  }
+
+  async validateWithDb(
+    db: PrismaDbClient,
+    memberId: number,
+    slotId: number,
+    now: Date = new Date()
+  ): Promise<{ eligible: boolean; failedRule?: string; reason?: string }> {
+    const dbRules = await db.gymRule.findMany({ where: { isActive: true } });
     const rulesMap = Object.fromEntries(dbRules.map((r) => [r.ruleKey, r.ruleValue]));
 
-    const ctx: RuleContext = { memberId, slotId, rules: rulesMap };
+    const ctx: RuleContext = { db, memberId, slotId, rules: rulesMap, now };
 
     for (const rule of this.rules) {
       const result = await rule.evaluate(ctx);

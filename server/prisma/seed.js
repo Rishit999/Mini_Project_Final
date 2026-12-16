@@ -3,13 +3,18 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.seedDatabase = seedDatabase;
+const node_crypto_1 = __importDefault(require("node:crypto"));
 const client_1 = require("@prisma/client");
-const bcryptjs_1 = __importDefault(require("bcryptjs"));
+const passwordHash_1 = require("../src/utils/passwordHash");
+const slotGenerator_service_1 = require("../src/utils/slotGenerator.service");
 const prisma = new client_1.PrismaClient();
-async function main() {
-    console.log('🌱 Seeding GYMVERSE 3D database...');
-    // ── Gym Rules ──────────────────────────────────────────────
-    console.log('📋 Seeding gym rules...');
+async function generateUnusableCatalogSecret() {
+    return (0, passwordHash_1.hashPassword)(`catalog-${node_crypto_1.default.randomBytes(32).toString('hex')}`);
+}
+async function seedDatabase() {
+    console.log('🌱 Seeding GYMVERSE 3D SQLite database (idempotent)...');
+    // ── Gym Rules (insert missing only; preserve admin edits) ──
     const rules = [
         { ruleKey: 'MAX_BOOKINGS_PER_DAY', ruleValue: '3', description: 'Maximum number of slots a member can book per day' },
         { ruleKey: 'MAX_BOOKINGS_PER_WEEK', ruleValue: '10', description: 'Maximum number of slots a member can book per week' },
@@ -26,37 +31,44 @@ async function main() {
     for (const rule of rules) {
         await prisma.gymRule.upsert({ where: { ruleKey: rule.ruleKey }, update: {}, create: rule });
     }
-    // ── Admin User ─────────────────────────────────────────────
-    console.log('👤 Seeding admin user...');
-    const adminHash = await bcryptjs_1.default.hash('admin123', 10);
-    await prisma.user.upsert({
-        where: { email: 'admin@gymverse.com' },
-        update: {},
-        create: { email: 'admin@gymverse.com', passwordHash: adminHash, role: 'ADMIN' },
-    });
-    // ── Trainer Users ──────────────────────────────────────────
-    console.log('🏋️ Seeding trainers...');
-    const trainerHash = await bcryptjs_1.default.hash('trainer123', 10);
+    // Note (Section 3): Never seed default admin credentials or auto-promote any user.
+    // Register an account normally via /auth and authorize via `pnpm admin:grant --user-id <ID>`.
+    // ── Trainer Catalog (random unguessable password hashes; never modifies existing users/grants) ──
     const trainerData = [
-        { email: 'arjun@gymverse.com', name: 'Arjun Sharma', specialty: 'Strength & Conditioning', bio: '8 years of experience in powerlifting and functional fitness.', rating: 4.9, experience: 8, pricePerSlot: 299.00 },
-        { email: 'priya@gymverse.com', name: 'Priya Nair', specialty: 'Yoga & Mindfulness', bio: 'Certified yoga instructor with expertise in Hatha and Vinyasa.', rating: 4.8, experience: 6, pricePerSlot: 249.00 },
-        { email: 'ravi@gymverse.com', name: 'Ravi Kumar', specialty: 'Cardio & HIIT', bio: 'Marathon runner and HIIT specialist. Former national-level athlete.', rating: 4.7, experience: 5, pricePerSlot: 199.00 },
-        { email: 'meera@gymverse.com', name: 'Meera Pillai', specialty: 'Personal Training & Nutrition', bio: 'Certified personal trainer and nutritionist.', rating: 4.9, experience: 7, pricePerSlot: 349.00 },
+        { email: 'arjun@gymverse.local', name: 'Arjun Sharma', specialty: 'Strength & Conditioning', bio: '8 years of experience in powerlifting and functional fitness.', rating: 4.9, experience: 8, pricePerSlot: 299.0 },
+        { email: 'priya@gymverse.local', name: 'Priya Nair', specialty: 'Yoga & Mindfulness', bio: 'Certified yoga instructor with expertise in Hatha and Vinyasa.', rating: 4.8, experience: 6, pricePerSlot: 249.0 },
+        { email: 'ravi@gymverse.local', name: 'Ravi Kumar', specialty: 'Cardio & HIIT', bio: 'Marathon runner and HIIT specialist. Former national-level athlete.', rating: 4.7, experience: 5, pricePerSlot: 199.0 },
+        { email: 'meera@gymverse.local', name: 'Meera Pillai', specialty: 'Personal Training & Nutrition', bio: 'Certified personal trainer and nutritionist.', rating: 4.9, experience: 7, pricePerSlot: 349.0 },
     ];
-    const trainers = [];
     for (const t of trainerData) {
-        const user = await prisma.user.upsert({
-            where: { email: t.email }, update: {},
-            create: { email: t.email, passwordHash: trainerHash, role: 'TRAINER' },
-        });
-        const trainer = await prisma.trainer.upsert({
-            where: { userId: user.id }, update: { pricePerSlot: t.pricePerSlot },
-            create: { userId: user.id, name: t.name, specialty: t.specialty, bio: t.bio, rating: t.rating, experience: t.experience, pricePerSlot: t.pricePerSlot },
-        });
-        trainers.push(trainer);
+        let user = await prisma.user.findUnique({ where: { email: t.email } });
+        if (!user) {
+            user = await prisma.user.create({
+                data: {
+                    email: t.email,
+                    passwordHash: await generateUnusableCatalogSecret(),
+                    role: 'TRAINER',
+                    adminGranted: false,
+                    adminRevoked: false,
+                },
+            });
+        }
+        const existingTrainer = await prisma.trainer.findUnique({ where: { userId: user.id } });
+        if (!existingTrainer) {
+            await prisma.trainer.create({
+                data: {
+                    userId: user.id,
+                    name: t.name,
+                    specialty: t.specialty,
+                    bio: t.bio,
+                    rating: t.rating,
+                    experience: t.experience,
+                    pricePerSlot: t.pricePerSlot,
+                },
+            });
+        }
     }
-    // ── Coupons ────────────────────────────────────────────────
-    console.log('🎟️ Seeding coupons...');
+    // ── Coupons (insert missing only) ──────────────────────────
     const validTo = new Date();
     validTo.setFullYear(validTo.getFullYear() + 1);
     const couponData = [
@@ -65,14 +77,12 @@ async function main() {
         { code: 'GYM20', discountType: 'PERCENT', value: 20, validTo, active: true, usageLimit: 300 },
     ];
     for (const c of couponData) {
-        await prisma.coupon.upsert({
-            where: { code: c.code },
-            update: { value: c.value, discountType: c.discountType, active: c.active, usageLimit: c.usageLimit },
-            create: c,
-        });
+        const exists = await prisma.coupon.findUnique({ where: { code: c.code } });
+        if (!exists) {
+            await prisma.coupon.create({ data: c });
+        }
     }
     // ── Gym Sections ───────────────────────────────────────────
-    console.log('🏢 Seeding gym sections...');
     const sectionsData = [
         { name: 'Cardio Zone', type: 'CARDIO', description: 'High-energy cardio area with treadmills, ellipticals, bikes and rowing machines. Perfect for endurance training.', capacity: 30, color: '#00ff88', positionX: -4, positionY: 0, positionZ: -4 },
         { name: 'Weight Training', type: 'WEIGHTS', description: 'Full free-weight section with barbells, dumbbells, power racks and cable machines for strength training.', capacity: 25, color: '#3b82f6', positionX: 4, positionY: 0, positionZ: -4 },
@@ -83,15 +93,13 @@ async function main() {
     for (const s of sectionsData) {
         const existing = await prisma.gymSection.findFirst({ where: { name: s.name } });
         if (!existing) {
-            const sec = await prisma.gymSection.create({ data: s });
-            sections.push(sec);
+            sections.push(await prisma.gymSection.create({ data: s }));
         }
         else {
             sections.push(existing);
         }
     }
     // ── Gym Equipment ──────────────────────────────────────────
-    console.log('🔧 Seeding gym equipment...');
     const equipmentData = [
         { sectionId: sections[0].id, name: 'Treadmill', brand: 'Technogym', quantity: 10 },
         { sectionId: sections[0].id, name: 'Elliptical Trainer', brand: 'Life Fitness', quantity: 6 },
@@ -112,7 +120,6 @@ async function main() {
             await prisma.gymEquipment.create({ data: eq });
     }
     // ── Achievements ───────────────────────────────────────────
-    console.log('🏆 Seeding achievements...');
     const achievementsData = [
         { name: 'First Step', description: 'Complete your first gym booking', icon: '🥾', category: 'BOOKING', xpReward: 50, condition: 'total_bookings >= 1' },
         { name: 'Week Warrior', description: 'Book slots for 7 consecutive days', icon: '⚔️', category: 'ATTENDANCE', xpReward: 200, condition: 'streak_days >= 7' },
@@ -128,75 +135,18 @@ async function main() {
         if (!exists)
             await prisma.achievement.create({ data: ach });
     }
-    // ── Demo Member ────────────────────────────────────────────
-    console.log('👥 Seeding demo member...');
-    const memberHash = await bcryptjs_1.default.hash('member123', 10);
-    const demoUser = await prisma.user.upsert({
-        where: { email: 'demo@gymverse.com' }, update: {},
-        create: { email: 'demo@gymverse.com', passwordHash: memberHash, role: 'MEMBER' },
-    });
-    const demoMember = await prisma.member.upsert({
-        where: { userId: demoUser.id }, update: {},
-        create: {
-            userId: demoUser.id, firstName: 'Demo', lastName: 'Member',
-            phone: '+91-9876543210', dateOfBirth: new Date('1998-05-15'), gender: 'MALE',
-        },
-    });
-    // Active membership for demo member
-    const existing = await prisma.membership.findFirst({ where: { memberId: demoMember.id, status: 'ACTIVE' } });
-    if (!existing) {
-        await prisma.membership.create({
-            data: {
-                memberId: demoMember.id, tier: 'PREMIUM', status: 'ACTIVE',
-                startDate: new Date(), endDate: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000),
-                monthlyFee: 2999, outstandingDues: 0, autoRenew: true,
-            },
-        });
-    }
-    // ── Generate Slots for next 31 days (supports VIP 30-day advance window) ──
-    console.log('📅 Seeding gym slots...');
-    const timeSlots = [
-        { start: '05:30', end: '06:30' }, { start: '06:30', end: '07:30' },
-        { start: '07:30', end: '08:30' }, { start: '09:00', end: '10:00' },
-        { start: '10:00', end: '11:00' }, { start: '11:00', end: '12:00' },
-        { start: '14:00', end: '15:00' }, { start: '15:00', end: '16:00' },
-        { start: '17:00', end: '18:00' }, { start: '18:00', end: '19:00' },
-        { start: '19:00', end: '20:00' }, { start: '20:00', end: '21:00' },
-    ];
-    const trainerMap = [trainers[2], trainers[0], trainers[1], trainers[3]];
-    for (let d = 0; d <= 30; d++) {
-        const slotDate = new Date();
-        slotDate.setDate(slotDate.getDate() + d);
-        slotDate.setHours(0, 0, 0, 0);
-        for (let si = 0; si < sections.length; si++) {
-            for (const ts of timeSlots) {
-                const exists = await prisma.gymSlot.findFirst({
-                    where: { sectionId: sections[si].id, date: slotDate, startTime: ts.start },
-                });
-                if (!exists) {
-                    await prisma.gymSlot.create({
-                        data: {
-                            sectionId: sections[si].id,
-                            trainerId: trainerMap[si].id,
-                            date: slotDate,
-                            startTime: ts.start,
-                            endTime: ts.end,
-                            capacity: sections[si].capacity,
-                            bookedCount: 0,
-                        },
-                    });
-                }
-            }
-        }
-    }
-    console.log('\n✅ Seeding complete!');
-    console.log('─────────────────────────────────────────');
-    console.log('  Demo Member  → demo@gymverse.com / member123');
-    console.log('  Admin        → admin@gymverse.com / admin123');
-    console.log('  Trainer      → arjun@gymverse.com / trainer123');
-    console.log('─────────────────────────────────────────\n');
+    // ── Rolling Gym Slots ──────────────────────────────────────
+    const createdSlots = await (0, slotGenerator_service_1.ensureRollingSlots)(slotGenerator_service_1.DEFAULT_ROLLING_WINDOW_DAYS);
+    console.log(`✅ Seed complete (created ${createdSlots} missing rolling slots).`);
 }
-main()
-    .catch((e) => { console.error(e); process.exit(1); })
-    .finally(async () => { await prisma.$disconnect(); });
+if (require.main === module) {
+    seedDatabase()
+        .catch((e) => {
+        console.error(e);
+        process.exit(1);
+    })
+        .finally(async () => {
+        await prisma.$disconnect();
+    });
+}
 //# sourceMappingURL=seed.js.map

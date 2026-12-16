@@ -3,39 +3,23 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import AuthPage from './AuthPage';
 import { useAuthStore } from '../stores/authStore';
-import { getMockResponse } from '../api/mockData';
+import { authApi } from '../api/auth.api';
 
-vi.mock('../api/auth.api', async () => {
-  const { getMockResponse: mockFn } = await import('../api/mockData');
-  const callMock = (method: string, url: string, data?: any) => {
-    const res = mockFn(method, url, data);
-    if (res.status >= 400) {
-      return Promise.reject({ response: res });
-    }
-    return Promise.resolve(res);
-  };
-  return {
-    authApi: {
-      login: (email: string, password: string) => callMock('POST', '/api/auth/login', { email, password }),
-      adminLogin: (email: string, password: string) =>
-        callMock('POST', '/api/auth/admin/login', { email, password }),
-      register: (payload: any) => callMock('POST', '/api/auth/register', payload),
-      getMe: () => callMock('GET', '/api/auth/me'),
-    },
-  };
-});
-
-describe('AuthPage — Member-only login & registration', () => {
+describe('AuthPage — Unified sign-in, Remember Me & Member registration', () => {
   let consoleErrorSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
+    vi.restoreAllMocks();
     localStorage.clear();
+    sessionStorage.clear();
     useAuthStore.setState({
       token: null,
       user: null,
       member: null,
+      trainer: null,
       activeMembership: null,
       isAuthenticated: false,
+      authChecked: true,
     });
     consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
   });
@@ -52,30 +36,60 @@ describe('AuthPage — Member-only login & registration', () => {
           <Route path="/dashboard" element={<div>Member Dashboard</div>} />
           <Route path="/membership" element={<div>Membership Page</div>} />
           <Route path="/admin" element={<div>Admin Dashboard</div>} />
+          <Route path="/forgot-password" element={<div>Forgot Password Screen</div>} />
         </Routes>
       </MemoryRouter>
     );
   }
 
-  it('does not show Admin demo credentials, account-type cards, or links to /admin/login', () => {
+  it('has one shared sign-in with no demo buttons, example credentials, or admin registration', () => {
     renderAuth('/auth');
 
+    expect(screen.queryByText(/Try Demo Mode/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/demo@gymverse\.com/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/admin@gymverse\.com/i)).not.toBeInTheDocument();
-    expect(screen.queryByText(/Choose your account type to continue/i)).not.toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: /admin/i })).not.toBeInTheDocument();
-    expect(screen.getByText(/demo@gymverse\.com/i)).toBeInTheDocument();
+    expect(screen.queryByText(/Choose your account type/i)).not.toBeInTheDocument();
+
+    const emailInput = screen.getByLabelText(/Email Address/i) as HTMLInputElement;
+    const passInput = screen.getByLabelText(/^Password$/i) as HTMLInputElement;
+    expect(emailInput.getAttribute('autocomplete')).toBe('username');
+    expect(passInput.getAttribute('autocomplete')).toBe('current-password');
+
+    const rememberBox = screen.getByLabelText(/Remember me on this device/i) as HTMLInputElement;
+    expect(rememberBox.checked).toBe(false);
+    expect(screen.getByText(/Leave unchecked on shared or public computers/i)).toBeInTheDocument();
+
+    const forgotLink = screen.getByRole('link', { name: /Forgot password\?/i });
+    expect(forgotLink).toHaveAttribute('href', '/forgot-password');
   });
 
-  it('Register tab goes directly to Member form with no account-type cards and registers a MEMBER', async () => {
+  it('Register tab shows live PasswordStrengthIndicator and creates an ordinary MEMBER', async () => {
+    const registerSpy = vi.spyOn(authApi, 'register').mockResolvedValue({
+      data: {
+        data: {
+          user: { id: 42, email: 'johnram3@gmail.com', role: 'MEMBER', canAccessAdmin: false },
+          member: { id: 12, firstName: 'John', lastName: 'Ram', phone: '+91-9876543210' },
+        },
+      },
+    } as any);
+
     renderAuth('/auth?tab=register');
 
-    expect(screen.queryByText(/Choose your account type to continue/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Choose your account type/i)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /Admin/i })).not.toBeInTheDocument();
+
+    const pwInput = screen.getByPlaceholderText('Create a strong password') as HTMLInputElement;
+    expect(pwInput.getAttribute('autocomplete')).toBe('new-password');
+
+    fireEvent.change(pwInput, { target: { value: 'abc' } });
+    expect(screen.getByText(/Strength:\s*Weak/i)).toBeInTheDocument();
+
+    fireEvent.change(pwInput, { target: { value: 'StrongGymPass99!' } });
+    expect(screen.getByText(/Strength:\s*Strong/i)).toBeInTheDocument();
 
     fireEvent.change(screen.getByPlaceholderText('John'), { target: { value: 'John' } });
     fireEvent.change(screen.getByPlaceholderText('Doe'), { target: { value: 'Ram' } });
     fireEvent.change(screen.getByPlaceholderText('you@example.com'), { target: { value: 'johnram3@gmail.com' } });
-    fireEvent.change(screen.getByPlaceholderText('Min. 6 characters'), { target: { value: 'secret123' } });
     fireEvent.change(screen.getByPlaceholderText('+91-9876543210'), { target: { value: '+91-9876543210' } });
     const dobInput = document.querySelector('input[type="date"]') as HTMLInputElement;
     fireEvent.change(dobInput, { target: { value: '1997-04-10' } });
@@ -85,53 +99,54 @@ describe('AuthPage — Member-only login & registration', () => {
     await waitFor(() => {
       expect(screen.getByText('Membership Page')).toBeInTheDocument();
     });
+    expect(registerSpy).toHaveBeenCalledTimes(1);
     expect(useAuthStore.getState().user?.role).toBe('MEMBER');
-
-    // Tampered role field in mockData /auth/register still creates MEMBER
-    const tamperedReg = getMockResponse('POST', '/api/auth/register', {
-      role: 'ADMIN',
-      email: 'hacker@test.com',
-      password: 'secret123',
-      firstName: 'H',
-      lastName: 'K',
-    });
-    expect(tamperedReg.status).toBe(201);
-    expect(tamperedReg.data.data.user.role).toBe('MEMBER');
+    expect(useAuthStore.getState().user?.canAccessAdmin).toBe(false);
     expect(consoleErrorSpy).not.toHaveBeenCalled();
   });
 
-  it('rejects ADMIN login on member /auth page and uses generic error for wrong password', async () => {
-    renderAuth('/auth');
+  it('routes approved admin to /admin when redirect=/admin and rejects /admin redirect for non-admins', async () => {
+    const loginSpy = vi.spyOn(authApi, 'login');
 
-    const emailInput = screen.getByPlaceholderText('you@example.com') as HTMLInputElement;
-    const passInput = screen.getByPlaceholderText('••••••••') as HTMLInputElement;
+    // Non-admin logging in with ?redirect=/admin goes to /dashboard
+    loginSpy.mockResolvedValueOnce({
+      data: {
+        data: {
+          user: { id: 5, email: 'user@test.com', role: 'MEMBER', canAccessAdmin: false },
+          member: { id: 5, firstName: 'Reg', lastName: 'User', phone: '9999999999' },
+        },
+      },
+    } as any);
 
-    // Wrong password for admin email returns generic Invalid email or password
-    fireEvent.change(emailInput, { target: { value: 'admin@gymverse.com' } });
-    fireEvent.change(passInput, { target: { value: 'wrongpass' } });
-    fireEvent.click(screen.getByRole('button', { name: /Login to GYMVERSE/i }));
-
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent('Invalid email or password');
-    });
-
-    // Valid admin password on member portal instructs user to use admin sign-in page
-    fireEvent.change(passInput, { target: { value: 'admin123' } });
-    fireEvent.click(screen.getByRole('button', { name: /Login to GYMVERSE/i }));
-
-    await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent('Please use the admin sign-in page.');
-    });
-
-    // Member credentials succeed and navigate to Member Dashboard
-    fireEvent.change(emailInput, { target: { value: 'demo@gymverse.com' } });
-    fireEvent.change(passInput, { target: { value: 'member123' } });
-    fireEvent.click(screen.getByRole('button', { name: /Login to GYMVERSE/i }));
+    renderAuth('/auth?redirect=%2Fadmin');
+    fireEvent.change(screen.getByLabelText(/Email Address/i), { target: { value: 'user@test.com' } });
+    fireEvent.change(screen.getByLabelText(/^Password$/i), { target: { value: 'StrongPass1!' } });
+    fireEvent.click(screen.getAllByRole('button', { name: /^Sign In$/i }).at(-1)!);
 
     await waitFor(() => {
       expect(screen.getByText('Member Dashboard')).toBeInTheDocument();
     });
-    expect(useAuthStore.getState().user?.role).toBe('MEMBER');
-    expect(consoleErrorSpy).not.toHaveBeenCalled();
+
+    // Reset & sign in approved member with canAccessAdmin=true and Remember Me checked
+    useAuthStore.getState().logout({ broadcast: false });
+    loginSpy.mockResolvedValueOnce({
+      data: {
+        data: {
+          user: { id: 6, email: 'lead@test.com', role: 'MEMBER', canAccessAdmin: true },
+          member: { id: 6, firstName: 'Lead', lastName: 'Member', phone: '8888888888' },
+        },
+      },
+    } as any);
+
+    const rendered = renderAuth('/auth?redirect=%2Fadmin');
+    fireEvent.change(rendered.getAllByLabelText(/Email Address/i).at(-1)!, { target: { value: 'lead@test.com' } });
+    fireEvent.change(rendered.getAllByLabelText(/^Password$/i).at(-1)!, { target: { value: 'StrongPass1!' } });
+    fireEvent.click(rendered.getAllByLabelText(/Remember me on this device/i).at(-1)!);
+    fireEvent.click(rendered.container.querySelector('button[type="submit"]')!);
+
+    await waitFor(() => {
+      expect(screen.getByText('Admin Dashboard')).toBeInTheDocument();
+    });
+    expect(loginSpy).toHaveBeenLastCalledWith('lead@test.com', 'StrongPass1!', true);
   });
 });
