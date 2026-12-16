@@ -8,6 +8,9 @@ import { useAuthStore } from '../stores/authStore';
 import PaymentCheckoutModal, { CheckoutSuccessData } from '../components/checkout/PaymentCheckoutModal';
 import { gymMusic } from '../lib/gymMusic';
 import toast from 'react-hot-toast';
+import { getGymCalendarYmd } from '../../../shared/src/gymTime';
+import { getGymPolicy } from '../../../shared/src/policyConfig';
+import { buildMembershipReceiptQrPayload } from '../../../shared/src/qrPayload';
 
 const PLANS = [
   { tier: 'BASIC', price: 999, icon: Shield, features: ['5 bookings/week', 'Cardio Zone access', 'Basic equipment', 'Mobile app'] },
@@ -29,8 +32,14 @@ export default function MembershipPage() {
   const [successData, setSuccessData] = useState<CheckoutSuccessData | null>(null);
 
   useEffect(() => {
+    const gymTz = getGymPolicy().gymTimeZone;
+    const todayYmd = getGymCalendarYmd(new Date(), gymTz);
     membershipApi.getMemberships().then((res) => {
-      const active = res.data?.data?.find((m: any) => m.status === 'ACTIVE');
+      const active = (res.data?.data || []).find((m: any) => {
+        if (String(m.status).toUpperCase() !== 'ACTIVE') return false;
+        if (!m.endDate) return true;
+        return getGymCalendarYmd(new Date(m.endDate), gymTz) >= todayYmd;
+      });
       if (active) {
         setCurrent(active);
         setActiveMembership(active);
@@ -114,15 +123,14 @@ export default function MembershipPage() {
       setSuccessData({
         transactionId: txnId,
         title: 'Membership Activated!',
-        subtitle: `Your ${selectedPlan.tier} membership is now active & verified on the server.`,
-        qrPayload: {
+        subtitle: `Receipt only (not a slot entry pass). Your ${selectedPlan.tier} membership is now active.`,
+        qrPayload: buildMembershipReceiptQrPayload({
           memberId: member?.id || 1,
-          user: user?.email,
           tier: selectedPlan.tier,
           validTill: newMembership?.endDate,
           transactionId: paymentInfo?.transactionId,
           qrToken,
-        },
+        }),
         details: [
           { label: 'Plan Tier', value: selectedPlan.tier },
           { label: 'Duration', value: `${duration} ${duration === 1 ? 'Month' : 'Months'}` },
@@ -286,6 +294,8 @@ export default function MembershipPage() {
           itemSubtitle={`${duration} ${duration === 1 ? 'Month' : 'Months'}${discountPercent > 0 ? ` (${discountPercent}% Duration Discount)` : ''}`}
           badgeText={selectedPlan.popular ? 'MOST POPULAR' : 'FULL ACCESS'}
           basePrice={calculatedPlanPrice}
+          membershipTier={selectedPlan.tier}
+          durationMonths={duration}
           onPay={handlePayMembership}
           isProcessing={isProcessing}
           successData={successData}

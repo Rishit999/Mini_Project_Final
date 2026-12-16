@@ -4,6 +4,6 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "scripts": {
-    "build": "../server/node_modules/.bin/tsc -p tsconfig.json"
+    "build": "node ../server/node_modules/typescript/bin/tsc -p tsconfig.json"
   }
 }

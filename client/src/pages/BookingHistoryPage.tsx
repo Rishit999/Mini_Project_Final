@@ -7,23 +7,31 @@ import {
   QrCode,
   CheckCircle,
   AlertTriangle,
-  RotateCcw,
-  HelpCircle,
-  ArrowRight,
+  Eye,
+  Lock,
 } from 'lucide-react';
-import { format } from 'date-fns';
 import Navbar from '../components/layout/Navbar';
 import { bookingApi } from '../api/booking.api';
 import { useNotificationStore } from '../stores/notificationStore';
 import { QRCodeSVG } from 'qrcode.react';
 import toast from 'react-hot-toast';
+import {
+  formatTicketSessionDate,
+  formatTicketTimestamp,
+  getGymCalendarYmd,
+  gymWallTimeToUtcMs,
+  isTicketSessionExpired,
+} from '../../../shared/src/gymTime';
+import { getGymPolicy } from '../../../shared/src/policyConfig';
+import { buildEntryPassQrValue } from '../../../shared/src/qrPayload';
 
-const STATUS_CONFIG: Record<string, { color: string; label: string; badgeClass: string }> = {
-  CONFIRMED: { color: '#34D399', label: 'Confirmed', badgeClass: 'bg-[#34D399]/15 text-[#34D399] border border-[#34D399]/30' },
-  PENDING: { color: '#FBBF24', label: 'Pending', badgeClass: 'bg-[#FBBF24]/15 text-[#FBBF24] border border-[#FBBF24]/30' },
-  CANCELLED: { color: '#A3A6AB', label: 'Cancelled', badgeClass: 'bg-[#2A2C30] text-[#A3A6AB] border border-[#2A2C30]' },
-  COMPLETED: { color: '#F0323C', label: 'Completed', badgeClass: 'bg-[#F0323C]/15 text-[#F0323C] border border-[#F0323C]/30' },
-  NO_SHOW: { color: '#FF7A80', label: 'No Show', badgeClass: 'bg-[#FF7A80]/15 text-[#FF7A80] border border-[#FF7A80]/30' },
+const STATUS_CONFIG: Record<string, { color: string; label: string; shortLabel: string; badgeClass: string }> = {
+  CONFIRMED: { color: '#34D399', label: 'Confirmed', shortLabel: 'Confirmed', badgeClass: 'bg-[#34D399]/15 text-[#34D399] border border-[#34D399]/30' },
+  PENDING: { color: '#FBBF24', label: 'Pending', shortLabel: 'Pending', badgeClass: 'bg-[#FBBF24]/15 text-[#FBBF24] border border-[#FBBF24]/30' },
+  CANCELLED: { color: '#A3A6AB', label: 'Cancelled', shortLabel: 'Cancelled', badgeClass: 'bg-[#2A2C30] text-[#A3A6AB] border border-[#2A2C30]' },
+  COMPLETED: { color: '#F0323C', label: 'Used · Attended', shortLabel: 'Used', badgeClass: 'bg-[#34D399]/15 text-[#34D399] border border-[#34D399]/30' },
+  EXPIRED: { color: '#FBBF24', label: 'Expired', shortLabel: 'Expired', badgeClass: 'bg-[#FBBF24]/15 text-[#FBBF24] border border-[#FBBF24]/30' },
+  NO_SHOW: { color: '#FF7A80', label: 'No Show', shortLabel: 'No Show', badgeClass: 'bg-[#FF7A80]/15 text-[#FF7A80] border border-[#FF7A80]/30' },
 };
 
 const CANCELLATION_REASONS = [
@@ -39,6 +47,7 @@ export default function BookingHistoryPage() {
   const [loading, setLoading] = useState(true);
   const [qrBooking, setQrBooking] = useState<any>(null);
   const [filter, setFilter] = useState<string>('ALL');
+  const [nowTick, setNowTick] = useState<Date>(() => new Date());
 
   // Cancellation modal states
   const [cancellingBooking, setCancellingBooking] = useState<any>(null);
@@ -63,16 +72,46 @@ export default function BookingHistoryPage() {
       .finally(() => setLoading(false));
   }, []);
 
+  // Recompute relative labels cleanly at next gym-local midnight if page or ticket stays open
+  useEffect(() => {
+    const gymTz = getGymPolicy().gymTimeZone;
+    const now = new Date();
+    const todayYmd = getGymCalendarYmd(now, gymTz);
+    const [y, m, d] = todayYmd.split('-').map(Number);
+    const nextDate = new Date(Date.UTC(y, m - 1, d + 1));
+    const tomorrowYmd = `${nextDate.getUTCFullYear()}-${String(nextDate.getUTCMonth() + 1).padStart(2, '0')}-${String(nextDate.getUTCDate()).padStart(2, '0')}`;
+    const nextMidnightMs = gymWallTimeToUtcMs(tomorrowYmd, '00:00', gymTz);
+    const delayMs = Math.max(1000, Math.min(86400_000, nextMidnightMs - now.getTime() + 250));
+    const timer = setTimeout(() => {
+      setNowTick(new Date());
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [nowTick]);
+
+  const openTicketModal = (booking: any) => {
+    setNowTick(new Date());
+    setQrBooking(booking);
+  };
+
+  const getTicketStateKey = (booking: any): string => {
+    const gymTz = getGymPolicy().gymTimeZone;
+    if (isTicketSessionExpired(booking?.status, booking?.slot?.date, booking?.slot?.endTime, nowTick, gymTz)) {
+      return 'EXPIRED';
+    }
+    return String(booking?.status || 'CONFIRMED').toUpperCase();
+  };
+
   const isFutureBooking = (booking: any) => {
-    if (booking.status !== 'CONFIRMED') return false;
-    if (!booking.slot?.date) return true;
+    if (booking.status !== 'CONFIRMED' && booking.status !== 'PENDING') return false;
+    if (!booking.slot?.date || !booking.slot?.startTime) return true;
     try {
-      const slotDate = new Date(booking.slot.date);
-      const today = new Date();
-      today.setHours(0, 0, 0, 0);
-      return slotDate.getTime() >= today.getTime();
+      const gymTz = getGymPolicy().gymTimeZone;
+      const slotYmd = getGymCalendarYmd(new Date(booking.slot.date), gymTz);
+      const slotStartMs = gymWallTimeToUtcMs(slotYmd, booking.slot.startTime, gymTz);
+      const minutesUntilStart = (slotStartMs - Date.now()) / 60000;
+      return minutesUntilStart >= 120;
     } catch {
-      return true;
+      return false;
     }
   };
 
@@ -96,27 +135,36 @@ export default function BookingHistoryPage() {
       });
 
       const paymentInfo = cancellingBooking.payment || cancellingBooking.payments?.[0];
+      const refundStatus = res.data?.refundStatus;
       const refundedAmount = Number(
-        res.data?.refundedAmount ?? paymentInfo?.finalAmount ?? 0
+        res.data?.refundedAmount ?? (refundStatus === 'REFUND_FAILED' ? 0 : paymentInfo?.finalAmount ?? 0)
       );
 
-      // Update state immediately: mark CANCELLED; only mark REFUNDED if money was actually paid
+      // Update state immediately: mark CANCELLED; reflect REFUNDED or REFUND_FAILED accurately
       setBookings((prev) =>
         prev.map((b) => {
           if (b.id !== cancellingBooking.id) return b;
           const existingPayment = b.payment || b.payments?.[0];
+          const nextPayStatus =
+            refundStatus === 'REFUND_FAILED'
+              ? 'REFUND_FAILED'
+              : refundedAmount > 0
+              ? 'REFUNDED'
+              : existingPayment?.status;
           return {
             ...b,
             status: 'CANCELLED',
             cancelReason: selectedReason,
             payment: existingPayment
-              ? { ...existingPayment, status: refundedAmount > 0 ? 'REFUNDED' : existingPayment.status }
+              ? { ...existingPayment, status: nextPayStatus }
               : undefined,
           };
         })
       );
 
-      if (refundedAmount > 0) {
+      if (refundStatus === 'REFUND_FAILED') {
+        toast.error(`Booking #${cancellingBooking.id} cancelled, but refund failed. Contact support.`);
+      } else if (refundedAmount > 0) {
         addNotification({
           title: 'Refund Initiated',
           message: `Your booking #${cancellingBooking.id} (${cancellingBooking.slot?.section?.name || 'Gym Slot'}) is cancelled. Your payment of ₹${refundedAmount} will be refunded within 5 to 7 working days. 😢`,
@@ -175,7 +223,7 @@ export default function BookingHistoryPage() {
 
         {/* Filters */}
         <div className="flex gap-2 mb-6 flex-wrap">
-          {['ALL', 'CONFIRMED', 'COMPLETED', 'CANCELLED'].map((f) => (
+          {['ALL', 'CONFIRMED', 'COMPLETED', 'EXPIRED', 'CANCELLED'].map((f) => (
             <button
               key={f}
               onClick={() => setFilter(f)}
@@ -185,149 +233,175 @@ export default function BookingHistoryPage() {
                   : 'border-[#2A2C30] bg-[#1A1B1E] text-[#A3A6AB] hover:text-white'
               }`}
             >
-              {f}
+              {f === 'COMPLETED' ? 'USED' : f}
             </button>
           ))}
         </div>
 
-        {filtered.length === 0 ? (
-          <div className="bg-[#1A1B1E] border border-[#2A2C30] rounded-xl py-20 text-center text-[#A3A6AB]">
-            <Calendar size={48} className="mx-auto mb-4 opacity-20" />
-            <p>No bookings found.</p>
-          </div>
-        ) : (
-          <div className="space-y-4">
-            {filtered.map((booking, i) => {
-              const cfg = STATUS_CONFIG[booking.status] || STATUS_CONFIG.CONFIRMED;
-              const canCancel = isFutureBooking(booking);
-              const isCancelled = booking.status === 'CANCELLED';
-              const payment = booking.payment || booking.payments?.[0] || null;
-              const isRefunded = payment?.status === 'REFUNDED';
-              const isFreeMembership =
-                payment?.method === 'MEMBERSHIP' ||
-                (Boolean(payment?.membershipTier) && Number(payment?.finalAmount ?? 0) === 0);
-              const isPayAsYouGo =
-                booking.bookingType === 'PAY_AS_YOU_GO' ||
-                Boolean(payment?.notes?.includes('Pay-as-you-go')) ||
-                Boolean(booking?.notes?.includes('Pay-as-you-go')) ||
-                Boolean(payment && !isFreeMembership && !payment.membershipTier);
+        {(() => {
+          const visible = filter === 'ALL' ? bookings : bookings.filter((b) => getTicketStateKey(b) === filter);
+          if (visible.length === 0) {
+            return (
+              <div className="bg-[#1A1B1E] border border-[#2A2C30] rounded-xl py-20 text-center text-[#A3A6AB]">
+                <Calendar size={48} className="mx-auto mb-4 opacity-20" />
+                <p>No bookings found.</p>
+              </div>
+            );
+          }
+          return (
+            <div className="space-y-4">
+              {visible.map((booking, i) => {
+                const gymTz = getGymPolicy().gymTimeZone;
+                const ticketState = getTicketStateKey(booking);
+                const cfg = STATUS_CONFIG[ticketState] || STATUS_CONFIG.CONFIRMED;
+                const canCancel = ticketState === 'CONFIRMED' && isFutureBooking(booking);
+                const isCancelled = ticketState === 'CANCELLED';
+                const isUsed = ticketState === 'COMPLETED';
+                const isExpired = ticketState === 'EXPIRED';
+                const isValidTicket = ticketState === 'CONFIRMED';
 
-              return (
-                <motion.div
-                  key={booking.id}
-                  initial={{ opacity: 0, y: 20 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  transition={{ delay: i * 0.05 }}
-                  className="bg-[#1A1B1E] border border-[#2A2C30] rounded-xl p-5 shadow-md hover:border-[#F0323C]/40 transition-all"
-                >
-                  <div className="flex items-start justify-between gap-4">
-                    <div className="flex-1">
-                      <div className="flex items-center gap-3 mb-2 flex-wrap">
-                        <span className="font-semibold text-white">
-                          {booking.slot?.section?.name}
-                        </span>
-                        <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${cfg.badgeClass}`}>
-                          {cfg.label}
-                        </span>
-                        {isPayAsYouGo && (
-                          <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-[#F0323C]/10 text-[#F0323C] border border-[#F0323C]/30">
-                            Pay-as-you-go
-                          </span>
-                        )}
-                        <span className="text-xs text-[#A3A6AB]">#{String(booking.id).padStart(5, '0')}</span>
+                const payment = booking.payment || booking.payments?.[0] || null;
+                const isRefunded = payment?.status === 'REFUNDED';
+                const isFreeMembership =
+                  payment?.method === 'MEMBERSHIP' ||
+                  (Boolean(payment?.membershipTier) && Number(payment?.finalAmount ?? 0) === 0);
+                const isPayAsYouGo =
+                  booking.bookingType === 'PAY_AS_YOU_GO' ||
+                  Boolean(payment?.notes?.includes('Pay-as-you-go')) ||
+                  Boolean(booking?.notes?.includes('Pay-as-you-go')) ||
+                  Boolean(payment && !isFreeMembership && !payment.membershipTier);
 
-                        {payment && (
-                          <span
-                            className={`text-xs px-2 py-0.5 rounded font-mono ${
-                              isRefunded
-                                ? 'bg-[#FBBF24]/10 text-[#FBBF24] border border-[#FBBF24]/30'
-                                : 'bg-[#34D399]/10 text-[#34D399] border border-[#34D399]/30'
-                            }`}
-                          >
-                            {isRefunded
-                              ? `REFUNDED ₹${payment.finalAmount} (${payment.method})`
-                              : isFreeMembership
-                              ? 'Free - included in membership'
-                              : `PAID ₹${payment.finalAmount} (${payment.method})`}
+                const sessionDisplay = formatTicketSessionDate(
+                  booking.slot?.date,
+                  booking.slot?.startTime,
+                  booking.slot?.endTime,
+                  nowTick,
+                  gymTz
+                );
+                const bookedOnDisplay = formatTicketTimestamp(booking.bookedAt, nowTick, gymTz) || 'Date unavailable';
+                const checkedInDisplay = formatTicketTimestamp(booking.checkedInAt, nowTick, gymTz);
+
+                return (
+                  <motion.div
+                    key={booking.id}
+                    initial={{ opacity: 0, y: 20 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ delay: i * 0.05 }}
+                    className="bg-[#1A1B1E] border border-[#2A2C30] rounded-xl p-5 shadow-md hover:border-[#F0323C]/40 transition-all"
+                  >
+                    <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center gap-3 mb-2 flex-wrap">
+                          <span className="font-semibold text-white">
+                            {booking.slot?.section?.name}
                           </span>
+                          <span className={`px-2.5 py-0.5 rounded-full text-xs font-semibold ${cfg.badgeClass}`}>
+                            {cfg.label}
+                          </span>
+                          {isPayAsYouGo && (
+                            <span className="px-2 py-0.5 rounded-full text-xs font-semibold bg-[#F0323C]/10 text-[#F0323C] border border-[#F0323C]/30">
+                              Pay-as-you-go
+                            </span>
+                          )}
+                          <span className="text-xs text-[#A3A6AB]">#{String(booking.id).padStart(5, '0')}</span>
+
+                          {payment && (
+                            <span
+                              className={`text-xs px-2 py-0.5 rounded font-mono ${
+                                isRefunded
+                                  ? 'bg-[#FBBF24]/10 text-[#FBBF24] border border-[#FBBF24]/30'
+                                  : 'bg-[#34D399]/10 text-[#34D399] border border-[#34D399]/30'
+                              }`}
+                            >
+                              {isRefunded
+                                ? `REFUNDED ₹${payment.finalAmount} (${payment.method})`
+                                : isFreeMembership
+                                ? 'Free - included in membership'
+                                : `PAID ₹${payment.finalAmount} (${payment.method})`}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="space-y-1 text-xs sm:text-sm text-[#A3A6AB]">
+                          <div className="flex items-center gap-2">
+                            <Calendar size={13} className="text-[#F0323C] shrink-0" />
+                            <span>
+                              <strong className="text-white/80 font-medium">Session:</strong> {sessionDisplay}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 text-xs text-[#A3A6AB]/80">
+                            <Clock size={12} className="shrink-0" />
+                            <span>
+                              <strong className="text-white/70 font-medium">Booked on:</strong> {bookedOnDisplay}
+                            </span>
+                          </div>
+                          {checkedInDisplay && (
+                            <div className="flex items-center gap-2 text-xs text-[#34D399]">
+                              <CheckCircle size={12} className="shrink-0" />
+                              <span>
+                                <strong className="font-medium">Checked in:</strong> {checkedInDisplay}
+                              </span>
+                            </div>
+                          )}
+                          {booking.slot?.trainer && (
+                            <div className="text-xs text-[#A3A6AB]">
+                              👤 {booking.slot.trainer.name}
+                            </div>
+                          )}
+                        </div>
+
+                        {isCancelled && (booking.cancelReason || booking.notes) && (
+                          <p className="text-xs text-[#FF7A80] mt-2 italic flex items-center gap-1">
+                            <span>Reason:</span> {booking.cancelReason || booking.notes}
+                          </p>
                         )}
                       </div>
 
-                      <div className="flex flex-wrap gap-4 text-sm text-[#A3A6AB]">
-                        <span className="flex items-center gap-1.5">
-                          <Calendar size={13} className="text-[#F0323C]" />
-                          {booking.slot?.date ? format(new Date(booking.slot.date), 'EEE, MMM d, yyyy') : 'Upcoming'}
-                        </span>
-                        <span className="flex items-center gap-1.5">
-                          <Clock size={13} className="text-[#A3A6AB]" />
-                          {booking.slot?.startTime} – {booking.slot?.endTime}
-                        </span>
-                        {booking.slot?.trainer && (
-                          <span className="flex items-center gap-1.5">
-                            👤 {booking.slot.trainer.name}
-                          </span>
-                        )}
-                      </div>
-
-                      {/* Cancellation reason if cancelled */}
-                      {isCancelled && (booking.cancelReason || booking.notes) && (
-                        <p className="text-xs text-[#FF7A80] mt-2 italic flex items-center gap-1">
-                          <span>Reason:</span> {booking.cancelReason || booking.notes}
-                        </p>
-                      )}
-
-                      <p className="text-xs text-[#A3A6AB]/60 mt-2">
-                        Booked on {format(new Date(booking.bookedAt), 'MMM d, yyyy h:mm a')}
-                      </p>
-                    </div>
-
-                    <div className="flex items-center gap-2 shrink-0">
-                      {booking.status === 'CONFIRMED' && (
-                        <>
-                          <motion.button
-                            whileHover={{ scale: 1.05 }}
-                            whileTap={{ scale: 0.95 }}
-                            onClick={() => setQrBooking(booking)}
-                            className="bg-[#101113] border border-[#2A2C30] hover:border-[#F0323C] rounded-lg p-2.5 text-[#F0323C]"
-                            title="Show QR Code"
-                          >
-                            <QrCode size={18} />
-                          </motion.button>
-
-                          {/* Only allow cancelling future bookings. Cancelled bookings cannot be cancelled again. */}
-                          {canCancel && (
+                      <div className="flex items-center gap-2 shrink-0">
+                        {isValidTicket ? (
+                          <>
                             <motion.button
                               whileHover={{ scale: 1.05 }}
                               whileTap={{ scale: 0.95 }}
-                              onClick={() => handleOpenCancelModal(booking)}
-                              className="bg-[#101113] border border-[#FF7A80]/30 hover:bg-[#FF7A80]/15 hover:border-[#FF7A80] rounded-lg p-2.5 text-[#FF7A80] flex items-center gap-1.5 text-xs font-semibold transition-all"
-                              title="Cancel Booking"
+                              onClick={() => openTicketModal(booking)}
+                              className="bg-[#101113] border border-[#2A2C30] hover:border-[#F0323C] rounded-lg p-2.5 text-[#F0323C]"
+                              title="Show QR Code"
+                              aria-label="Show QR Code"
                             >
-                              <XCircle size={17} />
-                              <span className="hidden sm:inline">Cancel Booking</span>
+                              <QrCode size={18} />
                             </motion.button>
-                          )}
-                        </>
-                      )}
 
-                      {booking.status === 'COMPLETED' && (
-                        <div className="flex items-center gap-1 text-[#34D399] text-xs font-semibold px-2 py-1 rounded bg-[#34D399]/10 border border-[#34D399]/20">
-                          <CheckCircle size={16} /> Attended
-                        </div>
-                      )}
-
-                      {isCancelled && (
-                        <span className="text-xs px-2.5 py-1 rounded bg-[#2A2C30] text-[#A3A6AB] border border-[#2A2C30] font-medium">
-                          Cancelled
-                        </span>
-                      )}
+                            {canCancel && (
+                              <motion.button
+                                whileHover={{ scale: 1.05 }}
+                                whileTap={{ scale: 0.95 }}
+                                onClick={() => handleOpenCancelModal(booking)}
+                                className="bg-[#101113] border border-[#FF7A80]/30 hover:bg-[#FF7A80]/15 hover:border-[#FF7A80] rounded-lg p-2.5 text-[#FF7A80] flex items-center gap-1.5 text-xs font-semibold transition-all"
+                                title="Cancel Booking"
+                              >
+                                <XCircle size={17} />
+                                <span className="hidden sm:inline">Cancel Booking</span>
+                              </motion.button>
+                            )}
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => openTicketModal(booking)}
+                            className="bg-[#101113] border border-[#2A2C30] hover:border-[#F0323C]/50 rounded-lg px-3 py-2 text-xs font-semibold text-[#F5F5F5] flex items-center gap-1.5 transition-colors"
+                          >
+                            <Eye size={14} />
+                            View ticket
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                </motion.div>
-              );
-            })}
-          </div>
-        )}
+                  </motion.div>
+                );
+              })}
+            </div>
+          );
+        })()}
 
         {/* 1. "Why are you cancelling?" Modal */}
         <AnimatePresence>
@@ -493,33 +567,109 @@ export default function BookingHistoryPage() {
           )}
         </AnimatePresence>
 
-        {/* 3. Check-in QR Modal */}
-        {qrBooking && (
-          <div
-            className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm"
-            onClick={() => setQrBooking(null)}
-          >
-            <motion.div
-              initial={{ scale: 0.9, opacity: 0 }}
-              animate={{ scale: 1, opacity: 1 }}
-              className="bg-[#1A1B1E] border border-[#2A2C30] rounded-2xl p-8 text-center max-w-xs mx-4 shadow-2xl"
-              onClick={(e) => e.stopPropagation()}
+        {/* 3. Ticket Details & Entry Pass Modal */}
+        {qrBooking && (() => {
+          const gymTz = getGymPolicy().gymTimeZone;
+          const ticketState = getTicketStateKey(qrBooking);
+          const cfg = STATUS_CONFIG[ticketState] || STATUS_CONFIG.CONFIRMED;
+          const isValidEntry = ticketState === 'CONFIRMED';
+          const sessionText = formatTicketSessionDate(
+            qrBooking.slot?.date,
+            qrBooking.slot?.startTime,
+            qrBooking.slot?.endTime,
+            nowTick,
+            gymTz
+          );
+          const bookedOnText =
+            formatTicketTimestamp(qrBooking.bookedAt, nowTick, gymTz) || 'Date unavailable';
+          const checkedInText = formatTicketTimestamp(qrBooking.checkedInAt, nowTick, gymTz);
+
+          return (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-sm p-4"
+              onClick={() => setQrBooking(null)}
             >
-              <h3 className="font-display text-lg font-bold text-[#F0323C] mb-2">Check-in QR Code</h3>
-              <p className="text-xs text-[#A3A6AB] mb-4">Show this at the gym entrance</p>
-              <div className="bg-white rounded-xl p-4 inline-block mb-4 shadow-md">
-                <QRCodeSVG value={qrBooking.qrToken || 'invalid'} size={180} />
-              </div>
-              <p className="text-xs font-semibold text-white mb-1">{qrBooking.slot?.section?.name}</p>
-              <p className="text-xs text-[#A3A6AB] mb-5">
-                {qrBooking.slot?.startTime} – {qrBooking.slot?.endTime}
-              </p>
-              <button onClick={() => setQrBooking(null)} className="btn-outline w-full text-sm py-2 px-6">
-                Close
-              </button>
-            </motion.div>
-          </div>
-        )}
+              <motion.div
+                role="dialog"
+                aria-modal="true"
+                aria-label="Booking Ticket"
+                initial={{ scale: 0.9, opacity: 0 }}
+                animate={{ scale: 1, opacity: 1 }}
+                className="bg-[#1A1B1E] border border-[#2A2C30] rounded-2xl p-6 sm:p-7 text-center max-w-sm w-full max-h-[90vh] overflow-y-auto shadow-2xl"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between gap-2 mb-3">
+                  <h3 className="font-display text-base sm:text-lg font-bold text-white text-left">
+                    {qrBooking.slot?.section?.name || 'Gym Session'} &middot; {cfg.shortLabel}
+                  </h3>
+                  <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold shrink-0 ${cfg.badgeClass}`}>
+                    {cfg.label}
+                  </span>
+                </div>
+
+                {/* Ticket Dates directly above QR / read-only section */}
+                <div className="bg-[#101113] border border-[#2A2C30] rounded-xl p-3.5 text-left text-xs space-y-2 mb-4">
+                  <div>
+                    <span className="text-[#A3A6AB]">Session &mdash; </span>
+                    <span className="text-white font-medium">{sessionText}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#A3A6AB]">Booked on &mdash; </span>
+                    <span className="text-white font-medium">{bookedOnText}</span>
+                  </div>
+                  {checkedInText && (
+                    <div>
+                      <span className="text-[#A3A6AB]">Checked in &mdash; </span>
+                      <span className="text-[#34D399] font-medium">{checkedInText}</span>
+                    </div>
+                  )}
+                </div>
+
+                {isValidEntry ? (
+                  <>
+                    <p className="text-xs text-[#A3A6AB] mb-3">Show this entry pass at the gym entrance</p>
+                    <div className="bg-white rounded-xl p-4 inline-block mb-4 shadow-md">
+                      <QRCodeSVG
+                        value={
+                          qrBooking.qrToken
+                            ? buildEntryPassQrValue({
+                                bookingId: Number(qrBooking.id),
+                                qrToken: String(qrBooking.qrToken),
+                                sectionName: qrBooking.slot?.section?.name,
+                                date: qrBooking.slot?.date
+                                  ? getGymCalendarYmd(new Date(qrBooking.slot.date), gymTz)
+                                  : undefined,
+                                startTime: qrBooking.slot?.startTime,
+                                endTime: qrBooking.slot?.endTime,
+                              })
+                            : 'invalid'
+                        }
+                        size={180}
+                      />
+                    </div>
+                  </>
+                ) : (
+                  <div className="bg-[#101113] border border-[#2A2C30] rounded-xl p-5 mb-4 text-center space-y-2">
+                    <Lock size={22} className="mx-auto text-[#A3A6AB]" />
+                    <p className="text-xs text-[#A3A6AB] leading-relaxed">
+                      {ticketState === 'COMPLETED'
+                        ? 'This used ticket is read-only.'
+                        : ticketState === 'EXPIRED'
+                        ? 'This expired ticket is read-only and cannot be scanned for entry.'
+                        : ticketState === 'CANCELLED'
+                        ? 'This cancelled ticket is read-only.'
+                        : 'This ticket is read-only.'}
+                    </p>
+                  </div>
+                )}
+
+                <button onClick={() => setQrBooking(null)} className="btn-outline w-full text-sm py-2 px-6">
+                  Close
+                </button>
+              </motion.div>
+            </div>
+          );
+        })()}
       </div>
     </div>
   );

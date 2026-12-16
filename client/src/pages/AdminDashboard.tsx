@@ -24,12 +24,16 @@ import {
   CheckCircle2,
   XCircle,
 } from 'lucide-react';
+import { Link } from 'react-router-dom';
 import Navbar from '../components/layout/Navbar';
 import { adminApi } from '../api/gym.api';
 import { bookingApi } from '../api/booking.api';
+import { authApi } from '../api/auth.api';
+import { useAuthStore } from '../stores/authStore';
 import toast from 'react-hot-toast';
 
 export default function AdminDashboard() {
+  const { user, member, trainer, setAuth, logout } = useAuthStore();
   const [stats, setStats] = useState<any>(null);
   const [rules, setRules] = useState<any[]>([]);
   const [members, setMembers] = useState<any[]>([]);
@@ -102,13 +106,29 @@ export default function AdminDashboard() {
       setTrainers(trainersRes.data?.data || []);
     } catch (err: any) {
       console.error('[AdminDashboard] Load error:', err);
+      if (err?.response?.status === 403 || err?.response?.status === 401) {
+        setStats(null);
+        setRules([]);
+        setMembers([]);
+        setBookings([]);
+        setPayments([]);
+        setPaymentSummary(null);
+        setCoupons([]);
+        setTrainers([]);
+        if (err?.response?.status === 403) {
+          authApi.getMe().then((me) => {
+            const u = me.data?.data;
+            if (u) setAuth({ id: u.id, email: u.email, role: u.role, canAccessAdmin: Boolean(u.canAccessAdmin) }, u.member || null, u.trainer || null);
+          }).catch(() => logout({ broadcast: false }));
+        }
+      }
       const errMsg = err?.response?.data?.error || err?.message || 'Failed to load admin dashboard data';
       setError(errMsg);
       toast.error(errMsg);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [setAuth, logout]);
 
   useEffect(() => {
     loadAdminData();
@@ -224,6 +244,30 @@ export default function AdminDashboard() {
     }
   };
 
+  const handleToggleMemberStatus = async (memberId: number, currentActive: boolean) => {
+    try {
+      await adminApi.updateMemberStatus(memberId, !currentActive);
+      setMembers((prev) =>
+        prev.map((m) =>
+          m.id === memberId && m.user ? { ...m, user: { ...m.user, isActive: !currentActive } } : m
+        )
+      );
+      toast.success(`Member ${!currentActive ? 'activated' : 'suspended'}!`);
+    } catch {
+      toast.error('Failed to update member status');
+    }
+  };
+
+  const handleReconcileOccupancy = async () => {
+    try {
+      const res = await adminApi.reconcileOccupancy();
+      toast.success(res.data?.message || 'Occupancy reconciled');
+      loadAdminData();
+    } catch {
+      toast.error('Failed to reconcile occupancy');
+    }
+  };
+
   // Filtered Payments
   const filteredPayments = useMemo(() => {
     return payments.filter((p) => {
@@ -282,13 +326,23 @@ export default function AdminDashboard() {
     <div className="min-h-screen bg-[#101113] text-[#F5F5F5]">
       <Navbar />
       <div className="pt-20 pb-12 px-4 sm:px-6 lg:px-8 max-w-7xl mx-auto">
-        <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} className="mb-8 flex items-center justify-between">
+        <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} className="mb-8 flex flex-wrap items-center justify-between gap-4">
           <div>
             <h1 className="font-display text-3xl font-bold mb-1 text-white">Admin Dashboard</h1>
             <p className="text-[#A3A6AB] text-sm">GYMVERSE 3D Control Center</p>
           </div>
-          <div className="px-3 py-1 rounded-full text-xs font-semibold bg-[#FBBF24]/15 text-[#FBBF24] border border-[#FBBF24]/30 flex items-center gap-1.5">
-            <Shield size={12} /> ADMIN
+          <div className="flex items-center gap-3">
+            {(member || trainer) && (
+              <Link
+                to="/dashboard"
+                className="btn-outline text-xs py-1.5 px-3"
+              >
+                Return to My Dashboard
+              </Link>
+            )}
+            <div className="px-3 py-1 rounded-full text-xs font-semibold bg-[#FBBF24]/15 text-[#FBBF24] border border-[#FBBF24]/30 flex items-center gap-1.5">
+              <Shield size={12} /> {user?.role === 'ADMIN' ? 'ADMIN' : 'AUTHORIZED ADMIN'}
+            </div>
           </div>
         </motion.div>
 
@@ -324,7 +378,10 @@ export default function AdminDashboard() {
               {[
                 { label: 'Total Members', value: stats.totalMembers },
                 { label: 'Active Plans', value: stats.activeMembers },
-                { label: "Today's Bookings", value: stats.todayBookings },
+                { label: 'Created Today', value: stats.todayBookingsCreated ?? stats.todayBookings },
+                { label: 'Sessions Today', value: stats.todaySessionsScheduled ?? 0 },
+                { label: 'Present Now', value: stats.currentOccupancy ?? 0 },
+                { label: 'Visits Completed', value: stats.completedVisitsToday ?? 0 },
                 {
                   label: 'Cancelled',
                   value: stats.cancelledBookings ?? bookings.filter((b: any) => b.status === 'CANCELLED').length,
@@ -334,7 +391,7 @@ export default function AdminDashboard() {
                   label: 'Refunds Total',
                   value: `₹${Number(paymentSummary?.refunds ?? stats.refunds ?? 0).toLocaleString()}`,
                 },
-                { label: 'Net Revenue', value: `₹${Number(stats.totalRevenue).toLocaleString()}` },
+                { label: 'Net Collected', value: `₹${Number(stats.totalRevenue ?? 0).toLocaleString()}` },
               ].map((kpi, i) => (
                 <motion.div
                   key={kpi.label}
@@ -358,7 +415,16 @@ export default function AdminDashboard() {
 
               {/* Section occupancy */}
               <div className="bg-[#1A1B1E] border border-[#2A2C30] rounded-xl p-6 shadow-md">
-                <h3 className="font-semibold text-white mb-4">Section Occupancy</h3>
+                <div className="flex items-center justify-between mb-4">
+                  <h3 className="font-semibold text-white">Section Occupancy</h3>
+                  <button
+                    type="button"
+                    onClick={handleReconcileOccupancy}
+                    className="btn-outline py-1 px-2.5 text-xs flex items-center gap-1"
+                  >
+                    <RotateCw size={12} /> Reconcile
+                  </button>
+                </div>
                 <div className="space-y-3">
                   {stats.sections?.map((s: any) => {
                     const pct = s.capacity > 0 ? Math.round((s.currentOccupancy / s.capacity) * 100) : 0;
@@ -392,7 +458,7 @@ export default function AdminDashboard() {
                   </div>
                 </div>
                 <div className="text-2xl font-bold font-display text-white">
-                  ₹{Number(paymentSummary?.totalRevenue ?? 114000).toLocaleString()}
+                  {paymentSummary ? `₹${Number(paymentSummary.totalRevenue).toLocaleString()}` : 'Unavailable'}
                 </div>
                 <p className="text-[11px] text-[#A3A6AB] mt-1">Lifetime verified earnings</p>
               </div>
@@ -405,9 +471,9 @@ export default function AdminDashboard() {
                   </div>
                 </div>
                 <div className="text-2xl font-bold font-display text-white">
-                  ₹{Number(paymentSummary?.todayRevenue ?? 3358).toLocaleString()}
+                  {paymentSummary ? `₹${Number(paymentSummary.todayRevenue).toLocaleString()}` : 'Unavailable'}
                 </div>
-                <p className="text-[11px] text-[#A3A6AB] mt-1">Processed today</p>
+                <p className="text-[11px] text-[#A3A6AB] mt-1">Processed today (IST)</p>
               </div>
 
               <div className="bg-[#1A1B1E] border border-[#2A2C30] rounded-xl p-5 shadow-md">
@@ -418,7 +484,7 @@ export default function AdminDashboard() {
                   </div>
                 </div>
                 <div className="text-2xl font-bold font-display text-white">
-                  ₹{Number(paymentSummary?.refunds ?? 200).toLocaleString()}
+                  {paymentSummary ? `₹${Number(paymentSummary.refunds).toLocaleString()}` : 'Unavailable'}
                 </div>
                 <p className="text-[11px] text-[#A3A6AB] mt-1">Cancelled slot refunds</p>
               </div>
@@ -431,7 +497,7 @@ export default function AdminDashboard() {
                   </div>
                 </div>
                 <div className="text-2xl font-bold font-display text-white">
-                  {paymentSummary?.paidMemberships ?? 38}
+                  {paymentSummary ? paymentSummary.paidMemberships : 'Unavailable'}
                 </div>
                 <p className="text-[11px] text-[#A3A6AB] mt-1">Active subscriptions</p>
               </div>
@@ -731,6 +797,19 @@ export default function AdminDashboard() {
                           </span>
                         )}
                         <span className="text-xs text-[#A3A6AB] font-mono">GV-{String(m.id).padStart(5, '0')}</span>
+                        {m.user && typeof m.user.isActive === 'boolean' && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleMemberStatus(m.id, m.user.isActive)}
+                            className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-all ${
+                              m.user.isActive
+                                ? 'bg-[#FF7A80]/10 text-[#FF7A80] border-[#FF7A80]/30 hover:bg-[#FF7A80]/20'
+                                : 'bg-[#34D399]/10 text-[#34D399] border-[#34D399]/30 hover:bg-[#34D399]/20'
+                            }`}
+                          >
+                            {m.user.isActive ? 'Suspend' : 'Activate'}
+                          </button>
+                        )}
                       </div>
                     </div>
                   );

@@ -1,5 +1,5 @@
-import { useEffect, useState, useMemo } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import { useEffect, useState, useMemo, useCallback, useRef } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   Calendar,
@@ -20,7 +20,7 @@ import {
   Smartphone,
   Building,
 } from 'lucide-react';
-import { format, addDays, startOfDay, startOfMonth, endOfMonth, startOfWeek, endOfWeek } from 'date-fns';
+import { format, addDays, startOfMonth, endOfMonth, startOfWeek, endOfWeek } from 'date-fns';
 import Navbar from '../components/layout/Navbar';
 import { slotApi, bookingApi } from '../api/booking.api';
 import { gymApi, membershipApi } from '../api/gym.api';
@@ -36,20 +36,9 @@ import {
   isZoneAllowedForTier,
   normalizeTier,
 } from '../../../shared/src/membershipBenefits';
-
-const INITIAL_SECTIONS = [
-  { id: 1, name: 'Cardio Zone', type: 'CARDIO', color: '#F0323C', capacity: 30, currentOccupancy: 14 },
-  { id: 2, name: 'Weight Training', type: 'WEIGHTS', color: '#F0323C', capacity: 25, currentOccupancy: 19 },
-  { id: 3, name: 'Yoga Studio', type: 'YOGA', color: '#F0323C', capacity: 20, currentOccupancy: 8 },
-  { id: 4, name: 'Personal Training', type: 'PERSONAL_TRAINING', color: '#F0323C', capacity: 10, currentOccupancy: 4 },
-];
-
-const DEFAULT_TRAINERS = [
-  { id: 1, name: 'Arjun Sharma', specialty: 'Strength & Conditioning', pricePerSlot: 299 },
-  { id: 2, name: 'Priya Nair', specialty: 'Yoga & Mindfulness', pricePerSlot: 249 },
-  { id: 3, name: 'Ravi Kumar', specialty: 'Cardio & HIIT', pricePerSlot: 199 },
-  { id: 4, name: 'Meera Pillai', specialty: 'Personal Training & Nutrition', pricePerSlot: 349 },
-];
+import { getGymCalendarYmd, getGymNowParts, parseTimeHmToMinutes } from '../../../shared/src/gymTime';
+import { getGymPolicy } from '../../../shared/src/policyConfig';
+import { buildEntryPassQrValue } from '../../../shared/src/qrPayload';
 
 const AVAILABLE_COUPONS = [
   { code: 'FIT10', label: '10% OFF', desc: '10% discount on slot booking' },
@@ -57,12 +46,51 @@ const AVAILABLE_COUPONS = [
   { code: 'GYM20', label: '20% OFF', desc: '20% Mega Fitness Discount' },
 ];
 
+const ZONE_KEY_TO_TYPE: Record<string, string> = {
+  cardio: 'CARDIO',
+  weights: 'WEIGHTS',
+  yoga: 'YOGA',
+  pt: 'PERSONAL_TRAINING',
+  personal_training: 'PERSONAL_TRAINING',
+  pool: 'POOL',
+  sauna: 'SAUNA',
+};
+
+function ymdToLocalDate(ymd: string): Date {
+  const [y, m, d] = ymd.split('-').map(Number);
+  return new Date(y, m - 1, d, 0, 0, 0, 0);
+}
+
+function resolveSectionParamToId(rawParam: string | null, sectionList: any[]): number | null {
+  if (!rawParam || sectionList.length === 0) return null;
+  const trimmed = rawParam.trim();
+  const numericId = Number(trimmed);
+  if (Number.isInteger(numericId) && numericId > 0) {
+    const byId = sectionList.find((s) => s.id === numericId);
+    if (byId) return byId.id;
+  }
+  const lower = trimmed.toLowerCase();
+  const mappedType = ZONE_KEY_TO_TYPE[lower] || trimmed.toUpperCase();
+  const byType = sectionList.find(
+    (s) => String(s.type || '').toUpperCase() === mappedType
+  );
+  if (byType) return byType.id;
+  const byName = sectionList.find((s) =>
+    String(s.name || '').toLowerCase().includes(lower)
+  );
+  return byName ? byName.id : null;
+}
+
 export default function SlotBookingPage() {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const sectionParam = searchParams.get('section');
   const { user, activeMembership, setActiveMembership } = useAuthStore();
-  const [sections, setSections] = useState<any[]>(INITIAL_SECTIONS);
+
+  const [sections, setSections] = useState<any[]>([]);
+  const [sectionsResolved, setSectionsResolved] = useState<boolean>(() => !sectionParam);
   const [selectedSection, setSelectedSection] = useState<number | null>(null);
-  const [selectedDate, setSelectedDate] = useState(startOfDay(new Date()));
+  const [selectedDate, setSelectedDate] = useState<Date>(() => ymdToLocalDate(getGymCalendarYmd()));
   const [slots, setSlots] = useState<any[]>([]);
   const [slotsLoading, setSlotsLoading] = useState(true);
   const [slotsError, setSlotsError] = useState<string | null>(null);
@@ -70,62 +98,118 @@ export default function SlotBookingPage() {
   const [selectedSlot, setSelectedSlot] = useState<number | null>(null);
   const [eligibility, setEligibility] = useState<any>(null);
   const [benefitsStatus, setBenefitsStatus] = useState<any>(null);
+  const [benefitsStatusError, setBenefitsStatusError] = useState(false);
   const [liveMembership, setLiveMembership] = useState<any | null>(null);
+  const [liveMembershipLoaded, setLiveMembershipLoaded] = useState(false);
   const [fallbackBookings, setFallbackBookings] = useState<any[]>([]);
 
   // Checkout modal states
   const [showCheckout, setShowCheckout] = useState(false);
-  const [trainers, setTrainers] = useState<any[]>(DEFAULT_TRAINERS);
+  const [trainers, setTrainers] = useState<any[]>([]);
   const [selectedTrainerId, setSelectedTrainerId] = useState<number | null>(null);
   const [couponCode, setCouponCode] = useState('');
   const [appliedCoupon, setAppliedCoupon] = useState<any | null>(null);
   const [couponError, setCouponError] = useState<string | null>(null);
   const [validatingCoupon, setValidatingCoupon] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState<'UPI' | 'CARD' | 'NET_BANKING'>('UPI');
-  const [upiId, setUpiId] = useState('member@oksbi');
+  const [upiId] = useState('member@oksbi');
   const [isProcessing, setIsProcessing] = useState(false);
   const [checkoutSuccess, setCheckoutSuccess] = useState<any | null>(null);
+  const checkoutIdempotencyKeyRef = useRef<string | null>(null);
 
-  const refreshBenefitsStatus = () => {
-    membershipApi.getMemberships().then((res) => {
-      const active = res.data?.data?.find((m: any) => String(m.status).toUpperCase() === 'ACTIVE') || null;
-      setLiveMembership(active);
-      if (active) {
+  const selectedDateYmd = useMemo(() => format(selectedDate, 'yyyy-MM-dd'), [selectedDate]);
+  const gymTz = getGymPolicy().gymTimeZone;
+  const gymNow = getGymNowParts(new Date(), gymTz);
+  const todayGymYmd = gymNow.ymd;
+
+  const refreshBenefitsStatus = useCallback((slotDateYmd?: string) => {
+    let cancelled = false;
+
+    membershipApi
+      .getMemberships()
+      .then((res) => {
+        if (cancelled) return;
+        const list = Array.isArray(res.data?.data) ? res.data.data : [];
+        const active = list.find((m: any) => String(m.status).toUpperCase() === 'ACTIVE') || null;
+        setLiveMembership(active);
+        setLiveMembershipLoaded(true);
         setActiveMembership(active);
-      }
-    }).catch(() => {});
+      })
+      .catch(() => {});
 
-    bookingApi.getBenefitsStatus().then((res) => {
-      if (res.data?.data) {
-        setBenefitsStatus(res.data.data);
-      }
-    }).catch(() => {
-      setBenefitsStatus(null);
-      bookingApi.getBookings().then((res) => {
-        if (Array.isArray(res.data?.data)) {
-          setFallbackBookings(res.data.data);
+    bookingApi
+      .getBenefitsStatus(slotDateYmd)
+      .then((res) => {
+        if (cancelled) return;
+        if (res.data?.data) {
+          setBenefitsStatus(res.data.data);
+          setBenefitsStatusError(false);
         }
-      }).catch(() => {});
-    });
-  };
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setBenefitsStatus(null);
+        setBenefitsStatusError(true);
+        bookingApi
+          .getBookings()
+          .then((res) => {
+            if (!cancelled && Array.isArray(res.data?.data)) {
+              setFallbackBookings(res.data.data);
+            }
+          })
+          .catch(() => {});
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [setActiveMembership]);
 
   useEffect(() => {
-    gymApi.getSections().then((res) => {
-      if (res.data?.data && res.data.data.length > 0) {
-        setSections(res.data.data);
-      }
-    });
+    let cancelled = false;
+    setSectionsResolved(!sectionParam);
 
-    bookingApi.getTrainers().then((res) => {
-      if (res.data?.data && res.data.data.length > 0) {
-        setTrainers(res.data.data);
-      }
-    }).catch(() => {});
+    gymApi
+      .getSections()
+      .then((res) => {
+        if (cancelled) return;
+        const list = Array.isArray(res.data?.data) ? res.data.data : [];
+        setSections(list);
+        if (sectionParam) {
+          const mappedId = resolveSectionParamToId(sectionParam, list);
+          if (mappedId !== null) {
+            setSelectedSection(mappedId);
+          }
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setSections([]);
+      })
+      .finally(() => {
+        if (!cancelled) setSectionsResolved(true);
+      });
 
-    refreshBenefitsStatus();
-  }, [user?.email]);
+    bookingApi
+      .getTrainers()
+      .then((res) => {
+        if (cancelled) return;
+        setTrainers(Array.isArray(res.data?.data) ? res.data.data : []);
+      })
+      .catch(() => {
+        if (!cancelled) setTrainers([]);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.email, sectionParam]);
 
   useEffect(() => {
+    return refreshBenefitsStatus(selectedDateYmd);
+  }, [user?.email, selectedDateYmd, refreshBenefitsStatus]);
+
+  useEffect(() => {
+    if (!sectionsResolved) return;
     let cancelled = false;
     setSelectedSlot(null);
     setEligibility(null);
@@ -133,7 +217,7 @@ export default function SlotBookingPage() {
     setSlotsError(null);
 
     slotApi
-      .getSlotsByDate(format(selectedDate, 'yyyy-MM-dd'), selectedSection ?? undefined)
+      .getSlotsByDate(selectedDateYmd, selectedSection ?? undefined)
       .then((res) => {
         if (cancelled) return;
         const list = Array.isArray(res.data?.data) ? res.data.data : [];
@@ -157,57 +241,114 @@ export default function SlotBookingPage() {
     return () => {
       cancelled = true;
     };
-  }, [selectedDate, selectedSection, slotsReloadTick]);
+  }, [selectedDateYmd, selectedSection, slotsReloadTick, sectionsResolved]);
 
+  // Guard against stale async responses when switching slots rapidly (U08)
   useEffect(() => {
-    if (!selectedSlot) { setEligibility(null); return; }
-    bookingApi.checkEligibility(selectedSlot).then((res) => setEligibility(res.data.data));
+    if (!selectedSlot) {
+      setEligibility(null);
+      return;
+    }
+    let cancelled = false;
+    setEligibility(null);
+
+    bookingApi
+      .checkEligibility(selectedSlot)
+      .then((res) => {
+        if (!cancelled) {
+          setEligibility(res.data?.data ?? null);
+        }
+      })
+      .catch((err: any) => {
+        if (!cancelled) {
+          setEligibility({
+            eligible: false,
+            failedRule: err?.response?.data?.failedRule || 'EligibilityError',
+            reason: err?.response?.data?.error || 'Could not verify slot eligibility.',
+          });
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [selectedSlot]);
 
-  // Selected slot details
+  // Reset checkout idempotency key when selection changes
+  useEffect(() => {
+    checkoutIdempotencyKeyRef.current = null;
+  }, [selectedSlot, selectedTrainerId, appliedCoupon?.code, paymentMethod]);
+
   const activeSlot = useMemo(() => {
     return slots.find((s) => s.id === selectedSlot) || null;
   }, [slots, selectedSlot]);
 
-  // Active plan benefits (never let benefitsStatus=false override a valid activeMembership; compute expiry from endDate)
+  // Effective membership state: never keep stale authStore membership when live getMemberships returned none (U09)
   const effectiveMembership = useMemo(() => {
+    if (liveMembershipLoaded) return liveMembership;
     return liveMembership ?? activeMembership ?? null;
-  }, [liveMembership, activeMembership]);
+  }, [liveMembershipLoaded, liveMembership, activeMembership]);
 
   const storeHasActive = useMemo(() => {
     return Boolean(effectiveMembership && String(effectiveMembership.status).toUpperCase() === 'ACTIVE');
   }, [effectiveMembership]);
 
+  const coverageCheckYmd =
+    getGymPolicy().coverageEvaluationDate === 'SESSION_DATE' ? selectedDateYmd : todayGymYmd;
+
   const storeIsExpired = useMemo(() => {
     if (!effectiveMembership?.endDate) return false;
-    const endDate = new Date(effectiveMembership.endDate);
-    if (Number.isNaN(endDate.getTime())) return false;
-    return endDate < startOfDay(new Date());
-  }, [effectiveMembership]);
+    const endYmd = getGymCalendarYmd(new Date(effectiveMembership.endDate), gymTz);
+    return endYmd < coverageCheckYmd;
+  }, [effectiveMembership, coverageCheckYmd, gymTz]);
+
+  const storeIsFutureStart = useMemo(() => {
+    if (!effectiveMembership?.startDate) return false;
+    const startYmd = getGymCalendarYmd(new Date(effectiveMembership.startDate), gymTz);
+    return startYmd > coverageCheckYmd;
+  }, [effectiveMembership, coverageCheckYmd, gymTz]);
 
   const storeTier = useMemo(() => {
-    return storeHasActive && !storeIsExpired ? normalizeTier(effectiveMembership?.tier) : null;
-  }, [storeHasActive, storeIsExpired, effectiveMembership]);
+    return storeHasActive && !storeIsExpired && !storeIsFutureStart
+      ? normalizeTier(effectiveMembership?.tier)
+      : null;
+  }, [storeHasActive, storeIsExpired, storeIsFutureStart, effectiveMembership]);
 
   const isMembershipExpired = useMemo(() => {
+    if (!benefitsStatusError && benefitsStatus && benefitsStatus.hasActiveMembership === false) {
+      return Boolean(benefitsStatus.isExpired);
+    }
     if (effectiveMembership?.endDate) {
       return storeIsExpired;
     }
     return Boolean(benefitsStatus?.isExpired);
-  }, [effectiveMembership, storeIsExpired, benefitsStatus]);
+  }, [benefitsStatusError, benefitsStatus, effectiveMembership, storeIsExpired]);
 
   const useBenefitsFromStatus = Boolean(
-    !isMembershipExpired &&
+    !benefitsStatusError &&
+      !isMembershipExpired &&
       benefitsStatus?.hasActiveMembership &&
       !benefitsStatus?.isExpired &&
       normalizeTier(benefitsStatus.tier)
   );
 
   const hasActiveMembership = useMemo(() => {
-    if (isMembershipExpired) return false;
+    if (isMembershipExpired || storeIsFutureStart) return false;
+    if (!benefitsStatusError && benefitsStatus && benefitsStatus.hasActiveMembership === false) {
+      return false;
+    }
     if (useBenefitsFromStatus) return true;
-    return Boolean(storeHasActive && !storeIsExpired && storeTier);
-  }, [isMembershipExpired, useBenefitsFromStatus, storeHasActive, storeIsExpired, storeTier]);
+    return Boolean(storeHasActive && !storeIsExpired && !storeIsFutureStart && storeTier);
+  }, [
+    isMembershipExpired,
+    storeIsFutureStart,
+    benefitsStatusError,
+    benefitsStatus,
+    useBenefitsFromStatus,
+    storeHasActive,
+    storeIsExpired,
+    storeTier,
+  ]);
 
   const activeTier = useMemo(() => {
     if (!hasActiveMembership || isMembershipExpired) return null;
@@ -290,17 +431,22 @@ export default function SlotBookingPage() {
       ? 'Yes (unlimited)'
       : `Yes (${trainerCoverage.remaining} of ${trainerCoverage.limit} left this month)`;
 
-  const benefitLine = useMemo(
-    () => formatSlotBenefitSummary(hasActiveMembership && !isMembershipExpired ? activeTier : null, effectiveAdvanceDays),
-    [hasActiveMembership, isMembershipExpired, activeTier, effectiveAdvanceDays]
-  );
+  const benefitLine = useMemo(() => {
+    const base = formatSlotBenefitSummary(
+      hasActiveMembership && !isMembershipExpired ? activeTier : null,
+      effectiveAdvanceDays
+    );
+    if (activeTier === 'VIP' && getGymPolicy().vipSubjectToDailyLimit) {
+      return `${base} (max 3 bookings/day capacity cap)`;
+    }
+    return base;
+  }, [hasActiveMembership, isMembershipExpired, activeTier, effectiveAdvanceDays]);
 
-  // Pricing calculations (matches server & mockData)
   const selectedTrainer = useMemo(() => {
     return trainers.find((t) => t.id === selectedTrainerId) || null;
   }, [trainers, selectedTrainerId]);
 
-  const baseSlotPrice = 200;
+  const baseSlotPrice = getGymPolicy().defaultSlotPrice;
   const trainerFee = selectedTrainer ? Number(selectedTrainer.pricePerSlot || 0) : 0;
 
   const pricing = useMemo(() => {
@@ -330,7 +476,6 @@ export default function SlotBookingPage() {
   const discountAmount = pricing.couponDiscount;
   const finalPayable = pricing.finalAmount;
 
-  // Apply Coupon
   const handleApplyCoupon = async (codeToApply?: string, overrideTrainerId?: number | null) => {
     const code = (codeToApply || couponCode).trim().toUpperCase();
     if (!code) return;
@@ -367,13 +512,15 @@ export default function SlotBookingPage() {
     setCouponError(null);
   };
 
-  // Execute Payment & Booking (can be triggered directly for free covered bookings or from Checkout Modal)
   const handlePay = async () => {
     if (!selectedSlot) return;
 
     setIsProcessing(true);
     try {
-      // Simulate brief gateway confirmation latency when payment is needed
+      if (!checkoutIdempotencyKeyRef.current) {
+        checkoutIdempotencyKeyRef.current = `bk-${selectedSlot}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      }
+
       if (finalPayable > 0) {
         await new Promise((r) => setTimeout(r, 800));
       }
@@ -386,18 +533,20 @@ export default function SlotBookingPage() {
         trainerId: selectedTrainerId,
         couponCode: appliedCoupon?.code || undefined,
         paymentMethod: isFreeMembership ? 'MEMBERSHIP' : paymentMethod,
+        idempotencyKey: checkoutIdempotencyKeyRef.current,
       });
 
       const responseData = res.data?.data;
+      checkoutIdempotencyKeyRef.current = null;
       setCheckoutSuccess(responseData);
       setShowCheckout(true);
-      toast.success(finalPayable === 0 ? 'Booking confirmed!' : 'Payment verified & slot booked!');
+      const serverFinal = Number(responseData?.payment?.finalAmount ?? finalPayable);
+      toast.success(serverFinal === 0 ? 'Booking confirmed!' : 'Payment verified & slot booked!');
 
-      // Update local slot capacity & refresh remaining benefits
       setSlots((prev) =>
         prev.map((s) => (s.id === selectedSlot ? { ...s, bookedCount: s.bookedCount + 1 } : s))
       );
-      refreshBenefitsStatus();
+      refreshBenefitsStatus(selectedDateYmd);
     } catch (err: any) {
       const msg = err.response?.data?.error || err.response?.data?.reason || 'Booking failed. Please try again.';
       toast.error(msg);
@@ -406,7 +555,6 @@ export default function SlotBookingPage() {
     }
   };
 
-  // Reset checkout on close or new booking
   const handleCloseCheckout = () => {
     setShowCheckout(false);
     setCheckoutSuccess(null);
@@ -414,13 +562,16 @@ export default function SlotBookingPage() {
     setCouponCode('');
     setCouponError(null);
     setSelectedTrainerId(null);
+    checkoutIdempotencyKeyRef.current = null;
   };
 
-  // Date navigation (respects plan advanceBookingDays)
-  const dates = useMemo(
-    () => Array.from({ length: Math.max(1, effectiveAdvanceDays) }, (_, i) => addDays(startOfDay(new Date()), i)),
-    [effectiveAdvanceDays]
-  );
+  // Date navigation: today (day 0) through day + effectiveAdvanceDays inclusive (8 buttons for 7-day window — U05)
+  const dates = useMemo(() => {
+    const base = ymdToLocalDate(todayGymYmd);
+    return Array.from({ length: Math.max(1, effectiveAdvanceDays + 1) }, (_, i) => addDays(base, i));
+  }, [todayGymYmd, effectiveAdvanceDays]);
+
+  const successFinalAmount = Number(checkoutSuccess?.payment?.finalAmount ?? finalPayable);
 
   return (
     <div className="min-h-screen bg-[#101113] text-[#F5F5F5]">
@@ -452,6 +603,7 @@ export default function SlotBookingPage() {
                 </button>
                 {sections.map((s) => {
                   const zoneAllowed = !hasActiveMembership || isMembershipExpired || isZoneAllowedForTier(activeTier, s);
+                  const liveFreeSpots = Math.max(0, Number(s.capacity || 0) - Number(s.currentOccupancy || 0));
                   return (
                     <button
                       key={s.id}
@@ -468,7 +620,7 @@ export default function SlotBookingPage() {
                       <div className="flex items-center gap-2">
                         <span>{s.name}</span>
                         <span className="ml-auto text-xs opacity-75">
-                          {zoneAllowed ? `${s.capacity - s.currentOccupancy} free` : 'Locked'}
+                          {zoneAllowed ? `${liveFreeSpots} floor spots now` : 'Locked'}
                         </span>
                       </div>
                       {!zoneAllowed && (
@@ -495,8 +647,9 @@ export default function SlotBookingPage() {
               </h3>
               <div className="grid grid-cols-7 gap-1">
                 {dates.map((d) => {
-                  const isToday = format(d, 'yyyy-MM-dd') === format(new Date(), 'yyyy-MM-dd');
-                  const isSel = format(d, 'yyyy-MM-dd') === format(selectedDate, 'yyyy-MM-dd');
+                  const ymd = format(d, 'yyyy-MM-dd');
+                  const isToday = ymd === todayGymYmd;
+                  const isSel = ymd === selectedDateYmd;
                   return (
                     <button
                       key={d.toISOString()}
@@ -553,9 +706,20 @@ export default function SlotBookingPage() {
                   {slots.map((slot) => {
                     const isFull = slot.bookedCount >= slot.capacity;
                     const zoneAllowed = !hasActiveMembership || isMembershipExpired || isZoneAllowedForTier(activeTier, slot.section);
-                    const isDisabled = isFull || !zoneAllowed;
+                    let isPastOrStarted = false;
+                    try {
+                      if (selectedDateYmd < todayGymYmd) {
+                        isPastOrStarted = true;
+                      } else if (selectedDateYmd === todayGymYmd && slot.startTime) {
+                        isPastOrStarted =
+                          parseTimeHmToMinutes(slot.startTime) <= gymNow.minutesSinceMidnight;
+                      }
+                    } catch {
+                      isPastOrStarted = false;
+                    }
+                    const isDisabled = isFull || !zoneAllowed || isPastOrStarted;
                     const isSelected = selectedSlot === slot.id;
-                    const pct = Math.round((slot.bookedCount / slot.capacity) * 100);
+                    const pct = slot.capacity > 0 ? Math.round((slot.bookedCount / slot.capacity) * 100) : 100;
                     return (
                       <motion.button
                         key={slot.id}
@@ -577,14 +741,18 @@ export default function SlotBookingPage() {
                           </span>
                           <span
                             className={`px-2 py-0.5 rounded-full text-xs font-semibold ${
-                              !zoneAllowed
-                                ? 'bg-[#FF7A80]/15 text-[#FF7A80] border border-[#FF7A80]/30'
-                                : isFull
+                              !zoneAllowed || isFull || isPastOrStarted
                                 ? 'bg-[#FF7A80]/15 text-[#FF7A80] border border-[#FF7A80]/30'
                                 : 'bg-[#34D399]/15 text-[#34D399] border border-[#34D399]/30'
                             }`}
                           >
-                            {!zoneAllowed ? 'Upgrade' : isFull ? 'Full' : `${slot.capacity - slot.bookedCount} left`}
+                            {!zoneAllowed
+                              ? 'Upgrade'
+                              : isPastOrStarted
+                              ? 'Started'
+                              : isFull
+                              ? 'Full'
+                              : `${slot.capacity - slot.bookedCount} left`}
                           </span>
                         </div>
                         <p className="text-xs text-[#A3A6AB] mb-1.5">{slot.section?.name}</p>
@@ -681,7 +849,9 @@ export default function SlotBookingPage() {
                           }}
                           className="input-field w-full py-2.5 px-3 text-sm cursor-pointer"
                         >
-                          <option value="">No Trainer (Self Workout)</option>
+                          <option value="">
+                            {trainers.length === 0 ? 'No Trainers Available (Self Workout)' : 'No Trainer (Self Workout)'}
+                          </option>
                           {trainers.map((t) => (
                             <option key={t.id} value={t.id}>
                               {isFreeTrainerYes
@@ -772,7 +942,7 @@ export default function SlotBookingPage() {
                       {checkoutSuccess ? 'Booking Confirmed' : 'Slot Booking Checkout'}
                     </h2>
                     <p className="text-xs text-[#A3A6AB]">
-                      {checkoutSuccess ? 'Payment verified and turnstile QR ready' : 'Review reservation and proceed with test payment'}
+                      {checkoutSuccess ? 'Payment verified and entry pass QR ready' : 'Review reservation and proceed with test payment'}
                     </p>
                   </div>
                 </div>
@@ -787,7 +957,6 @@ export default function SlotBookingPage() {
               {!checkoutSuccess ? (
                 /* CHECKOUT FORM */
                 <div className="p-6 space-y-6 max-h-[75vh] overflow-y-auto">
-                  {/* 1. Booking Summary */}
                   <div className="bg-[#101113] border border-[#2A2C30] rounded-xl p-4">
                     <p className="text-xs font-semibold text-[#A3A6AB] mb-2 uppercase tracking-wider">Slot Details</p>
                     <div className="flex items-start justify-between gap-4">
@@ -822,7 +991,6 @@ export default function SlotBookingPage() {
                     )}
                   </div>
 
-                  {/* 2. Trainer Selection (Optional) */}
                   <div>
                     <label className="block text-xs font-semibold text-[#A3A6AB] uppercase tracking-wider mb-2">
                       Personal Trainer <span className="text-[#A3A6AB]/60 font-normal lowercase">(optional)</span>
@@ -832,7 +1000,6 @@ export default function SlotBookingPage() {
                       onChange={(e) => {
                         const val = e.target.value ? Number(e.target.value) : null;
                         setSelectedTrainerId(val);
-                        // Re-validate coupon if already applied
                         if (appliedCoupon) {
                           handleApplyCoupon(appliedCoupon.code, val);
                         }
@@ -857,91 +1024,87 @@ export default function SlotBookingPage() {
                     )}
                   </div>
 
-                  {/* 3. Coupon Code & Available Coupons (only when a fee applies) */}
                   {!(pricing.slotIncludedInMembership && pricing.effectiveTrainerFee === 0) && (
-                  <div>
-                    <label className="block text-xs font-semibold text-[#A3A6AB] uppercase tracking-wider mb-2">
-                      Promo / Coupon Code
-                    </label>
-                    <div className="flex gap-2">
-                      <div className="relative flex-1">
-                        <Tag size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#A3A6AB]" />
-                        <input
-                          type="text"
-                          value={couponCode}
-                          onChange={(e) => setCouponCode(e.target.value.toUpperCase())}
-                          placeholder="e.g. FIT10, WELCOME100"
-                          disabled={!!appliedCoupon}
-                          className="input-field w-full pl-10 pr-3 py-2.5 uppercase font-mono text-sm tracking-wider"
-                        />
+                    <div>
+                      <label className="block text-xs font-semibold text-[#A3A6AB] uppercase tracking-wider mb-2">
+                        Promo / Coupon Code
+                      </label>
+                      <div className="flex gap-2">
+                        <div className="relative flex-1">
+                          <Tag size={16} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-[#A3A6AB]" />
+                          <input
+                            type="text"
+                            value={couponCode}
+                            onChange={(e) => setCouponCode(e.target.value.toUpperCase())}
+                            placeholder="e.g. FIT10, WELCOME100"
+                            disabled={!!appliedCoupon}
+                            className="input-field w-full pl-10 pr-3 py-2.5 uppercase font-mono text-sm tracking-wider"
+                          />
+                        </div>
+                        {appliedCoupon ? (
+                          <button
+                            type="button"
+                            onClick={handleRemoveCoupon}
+                            className="btn-outline px-4 py-2.5 text-xs text-[#FF7A80] border-[#FF7A80]/40 hover:bg-[#FF7A80]/10"
+                          >
+                            Remove
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => handleApplyCoupon()}
+                            disabled={!couponCode.trim() || validatingCoupon}
+                            className="btn-primary px-5 py-2.5 text-xs font-bold disabled:opacity-50 flex items-center gap-1.5"
+                          >
+                            {validatingCoupon ? <Loader size={14} className="animate-spin" /> : 'Apply'}
+                          </button>
+                        )}
                       </div>
-                      {appliedCoupon ? (
-                        <button
-                          type="button"
-                          onClick={handleRemoveCoupon}
-                          className="btn-outline px-4 py-2.5 text-xs text-[#FF7A80] border-[#FF7A80]/40 hover:bg-[#FF7A80]/10"
+
+                      {appliedCoupon && (
+                        <motion.div
+                          initial={{ opacity: 0, height: 0 }}
+                          animate={{ opacity: 1, height: 'auto' }}
+                          className="mt-2.5 text-xs text-[#34D399] flex items-center gap-1.5 bg-[#34D399]/10 border border-[#34D399]/30 rounded-lg p-2.5"
                         >
-                          Remove
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => handleApplyCoupon()}
-                          disabled={!couponCode.trim() || validatingCoupon}
-                          className="btn-primary px-5 py-2.5 text-xs font-bold disabled:opacity-50 flex items-center gap-1.5"
-                        >
-                          {validatingCoupon ? <Loader size={14} className="animate-spin" /> : 'Apply'}
-                        </button>
+                          <Check size={14} className="shrink-0" />
+                          <span>
+                            Coupon <strong>{appliedCoupon.code}</strong> applied! You saved <strong>₹{discountAmount}</strong>.
+                          </span>
+                        </motion.div>
+                      )}
+                      {couponError && (
+                        <p className="mt-2 text-xs text-[#FF7A80] flex items-center gap-1">
+                          <AlertTriangle size={13} /> {couponError}
+                        </p>
+                      )}
+
+                      {!appliedCoupon && (
+                        <div className="mt-3">
+                          <p className="text-[11px] text-[#A3A6AB] mb-1.5 flex items-center gap-1">
+                            <Sparkles size={12} className="text-[#FBBF24]" /> Available Coupons (tap to apply):
+                          </p>
+                          <div className="flex flex-wrap gap-2">
+                            {AVAILABLE_COUPONS.map((c) => (
+                              <button
+                                key={c.code}
+                                type="button"
+                                onClick={() => {
+                                  setCouponCode(c.code);
+                                  handleApplyCoupon(c.code);
+                                }}
+                                className="px-2.5 py-1 rounded-md text-xs bg-[#101113] border border-[#2A2C30] hover:border-[#F0323C] text-white flex items-center gap-1.5 transition-colors"
+                              >
+                                <span className="font-mono text-[#F0323C] font-bold">{c.code}</span>
+                                <span className="text-[10px] text-[#A3A6AB]">({c.label})</span>
+                              </button>
+                            ))}
+                          </div>
+                        </div>
                       )}
                     </div>
-
-                    {/* Applied feedback or Error */}
-                    {appliedCoupon && (
-                      <motion.div
-                        initial={{ opacity: 0, height: 0 }}
-                        animate={{ opacity: 1, height: 'auto' }}
-                        className="mt-2.5 text-xs text-[#34D399] flex items-center gap-1.5 bg-[#34D399]/10 border border-[#34D399]/30 rounded-lg p-2.5"
-                      >
-                        <Check size={14} className="shrink-0" />
-                        <span>
-                          Coupon <strong>{appliedCoupon.code}</strong> applied! You saved <strong>₹{discountAmount}</strong>.
-                        </span>
-                      </motion.div>
-                    )}
-                    {couponError && (
-                      <p className="mt-2 text-xs text-[#FF7A80] flex items-center gap-1">
-                        <AlertTriangle size={13} /> {couponError}
-                      </p>
-                    )}
-
-                    {/* Available coupons to tap */}
-                    {!appliedCoupon && (
-                      <div className="mt-3">
-                        <p className="text-[11px] text-[#A3A6AB] mb-1.5 flex items-center gap-1">
-                          <Sparkles size={12} className="text-[#FBBF24]" /> Available Coupons (tap to apply):
-                        </p>
-                        <div className="flex flex-wrap gap-2">
-                          {AVAILABLE_COUPONS.map((c) => (
-                            <button
-                              key={c.code}
-                              type="button"
-                              onClick={() => {
-                                setCouponCode(c.code);
-                                handleApplyCoupon(c.code);
-                              }}
-                              className="px-2.5 py-1 rounded-md text-xs bg-[#101113] border border-[#2A2C30] hover:border-[#F0323C] text-white flex items-center gap-1.5 transition-colors"
-                            >
-                              <span className="font-mono text-[#F0323C] font-bold">{c.code}</span>
-                              <span className="text-[10px] text-[#A3A6AB]">({c.label})</span>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                  </div>
                   )}
 
-                  {/* 4. Price Breakdown */}
                   <div className="bg-[#101113] border border-[#2A2C30] rounded-xl p-4 space-y-2.5 text-xs">
                     <p className="font-semibold text-[#A3A6AB] uppercase tracking-wider text-[11px] mb-2">Price Breakdown</p>
                     <div className="flex justify-between text-[#A3A6AB]">
@@ -982,7 +1145,6 @@ export default function SlotBookingPage() {
                     </div>
                   </div>
 
-                  {/* 5. Payment Methods (skipped when total is Rs. 0) */}
                   {finalPayable === 0 ? (
                     <div className="bg-[#34D399]/10 border border-[#34D399]/30 rounded-xl p-4 flex items-center gap-3 text-xs">
                       <ShieldCheck size={18} className="text-[#34D399] shrink-0" />
@@ -1046,7 +1208,6 @@ export default function SlotBookingPage() {
                     </div>
                   )}
 
-                  {/* Pay / Confirm Button */}
                   <motion.button
                     whileHover={{ scale: 1.01 }}
                     whileTap={{ scale: 0.99 }}
@@ -1083,10 +1244,10 @@ export default function SlotBookingPage() {
 
                   <div>
                     <h3 className="font-display text-2xl font-black text-white">
-                      {(checkoutSuccess.payment?.finalAmount ?? finalPayable) === 0 ? 'Booking Confirmed!' : 'Payment Successful!'}
+                      {successFinalAmount === 0 ? 'Booking Confirmed!' : 'Payment Successful!'}
                     </h3>
                     <p className="text-xs text-[#A3A6AB] mt-1">
-                      Your slot reservation is confirmed. Present your QR at the entrance.
+                      Your slot reservation is confirmed. Present this Entry Pass QR at the gym entrance.
                     </p>
                     <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-mono bg-[#101113] border border-[#2A2C30] text-[#A3A6AB] mt-3">
                       <span>Txn ID:</span>
@@ -1094,24 +1255,21 @@ export default function SlotBookingPage() {
                     </div>
                   </div>
 
-                  {/* QR Code Container */}
                   <div className="bg-white p-4 rounded-2xl w-48 h-48 mx-auto flex items-center justify-center shadow-xl border-4 border-[#2A2C30]">
                     <QRCodeSVG
-                      value={JSON.stringify({
-                        bookingId: checkoutSuccess.booking?.id,
-                        user: user?.email,
-                        zone: activeSlot?.section?.name,
-                        slot: `${activeSlot?.startTime} - ${activeSlot?.endTime}`,
-                        trainer: selectedTrainer?.name || 'None',
-                        transactionId: checkoutSuccess.payment?.transactionId,
-                        qrToken: checkoutSuccess.qrToken || checkoutSuccess.booking?.qrToken,
+                      value={buildEntryPassQrValue({
+                        bookingId: Number(checkoutSuccess.booking?.id || 0),
+                        qrToken: String(checkoutSuccess.qrToken || checkoutSuccess.booking?.qrToken || ''),
+                        sectionName: activeSlot?.section?.name,
+                        date: selectedDateYmd,
+                        startTime: activeSlot?.startTime,
+                        endTime: activeSlot?.endTime,
                       })}
                       size={152}
                       level="M"
                     />
                   </div>
 
-                  {/* Booking receipt details */}
                   <div className="bg-[#101113] border border-[#2A2C30] rounded-xl p-4 text-xs text-left space-y-2">
                     <div className="flex justify-between">
                       <span className="text-[#A3A6AB]">Zone:</span>
@@ -1132,16 +1290,15 @@ export default function SlotBookingPage() {
                     <div className="flex justify-between pt-2 border-t border-[#2A2C30]">
                       <span className="text-[#A3A6AB]">Amount Paid:</span>
                       <span className="text-[#34D399] font-bold">
-                        {(checkoutSuccess.payment?.finalAmount ?? finalPayable) === 0
+                        {successFinalAmount === 0
                           ? pricing.slotIncludedInMembership
                             ? 'Rs. 0 — Covered by membership'
                             : 'Rs. 0 — Pay-as-you-go (Coupon applied)'
-                          : `₹${checkoutSuccess.payment?.finalAmount ?? finalPayable} (${checkoutSuccess.payment?.method || paymentMethod})`}
+                          : `₹${successFinalAmount} (${checkoutSuccess.payment?.method || paymentMethod})`}
                       </span>
                     </div>
                   </div>
 
-                  {/* Actions */}
                   <div className="flex flex-col sm:flex-row gap-3">
                     <button
                       onClick={() => navigate('/history')}

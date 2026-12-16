@@ -4,29 +4,30 @@ import request from 'supertest';
 
 vi.mock('../../config/database', () => ({
   default: {
-    user: { findUnique: vi.fn(), create: vi.fn() },
+    user: { findUnique: vi.fn(), create: vi.fn(), update: vi.fn() },
+    userSession: { create: vi.fn(), findUnique: vi.fn(), update: vi.fn(), updateMany: vi.fn() },
+    passwordResetToken: { findUnique: vi.fn(), create: vi.fn(), updateMany: vi.fn() },
     member: { create: vi.fn() },
     $transaction: vi.fn(),
   },
-}));
-
-vi.mock('bcryptjs', () => ({
-  default: {
-    hash: vi.fn().mockResolvedValue('hashed-pw'),
-    compare: vi.fn(),
-  },
+  ensureSqliteConfigured: vi.fn(),
 }));
 
 import prisma from '../../config/database';
 import bcrypt from 'bcryptjs';
-import { register, login, adminLogin } from './auth.controller';
+import { hashPassword, verifyPassword } from '../../utils/passwordHash';
+import { register, login } from './auth.controller';
+import { csrfProtection } from '../../middleware/auth.middleware';
 import authRoutes from './auth.routes';
 import { resetRateLimits } from '../../middleware/rateLimit.middleware';
 
 function makeRes() {
+  const cookies: Record<string, { val: string; opts: any }> = {};
   const res: any = {
     statusCode: 200,
     body: null,
+    cookies,
+    cleared: [] as string[],
     status(code: number) {
       this.statusCode = code;
       return this;
@@ -35,23 +36,53 @@ function makeRes() {
       this.body = payload;
       return this;
     },
+    cookie(name: string, val: string, opts: any) {
+      cookies[name] = { val, opts };
+      return this;
+    },
+    clearCookie(name: string) {
+      this.cleared.push(name);
+      return this;
+    },
   };
   return res;
 }
 
-describe('auth.controller — member-only registration & portal-separated login', () => {
+describe('auth.controller & security primitives — unified login, scrypt, sessions, CSRF', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     resetRateLimits();
-    (bcrypt.compare as any).mockResolvedValue(true);
+    (prisma.userSession.create as any).mockResolvedValue({ id: 'sess-1' });
   });
 
-  it('registers a MEMBER and ignores any client-supplied role (even ADMIN)', async () => {
+  it('passwordHash verifies legacy bcrypt AND handles 100-char UTF-8 passphrases without 72-byte truncation', async () => {
+    const legacyHash = await bcrypt.hash('OldPass123!', 8);
+    expect(await verifyPassword('OldPass123!', legacyHash)).toBe(true);
+    expect(await verifyPassword('WrongPass123!', legacyHash)).toBe(false);
+
+    const longPass1 = `${'A'.repeat(75)}GymVersePassphrase99!_Alpha🔥`;
+    const longPass2 = `${'A'.repeat(75)}GymVersePassphrase99!_Omega🔥`;
+    const stored = await hashPassword(longPass1);
+    expect(stored.startsWith('scrypt$')).toBe(true);
+    expect(await verifyPassword(longPass1, stored)).toBe(true);
+    expect(await verifyPassword(longPass2, stored)).toBe(false);
+  });
+
+  it('registers a MEMBER and ignores client-supplied role/adminGranted', async () => {
     (prisma.user.findUnique as any).mockResolvedValue(null);
-    const txUserCreate = vi.fn().mockResolvedValue({ id: 10, email: 'mem@test.com', role: 'MEMBER' });
-    const txMemberCreate = vi
-      .fn()
-      .mockResolvedValue({ id: 20, firstName: 'John', lastName: 'Doe', phone: '9999999999' });
+    const txUserCreate = vi.fn().mockResolvedValue({
+      id: 10,
+      email: 'mem@test.com',
+      role: 'MEMBER',
+      adminGranted: false,
+      adminRevoked: false,
+    });
+    const txMemberCreate = vi.fn().mockResolvedValue({
+      id: 20,
+      firstName: 'John',
+      lastName: 'Doe',
+      phone: '9999999999',
+    });
 
     (prisma.$transaction as any).mockImplementation(async (cb: any) =>
       cb({
@@ -61,10 +92,12 @@ describe('auth.controller — member-only registration & portal-separated login'
     );
 
     const req: any = {
+      headers: {},
       body: {
         role: 'ADMIN',
+        adminGranted: true,
         email: 'Mem@Test.com',
-        password: 'password123',
+        password: 'StrongPass123!',
         firstName: 'John',
         lastName: 'Doe',
         phone: '9999999999',
@@ -78,167 +111,158 @@ describe('auth.controller — member-only registration & portal-separated login'
 
     expect(res.statusCode).toBe(201);
     expect(res.body.success).toBe(true);
-    expect(txUserCreate).toHaveBeenCalledWith({
-      data: { email: 'mem@test.com', passwordHash: 'hashed-pw', role: 'MEMBER' },
-    });
+    expect(txUserCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({
+          email: 'mem@test.com',
+          role: 'MEMBER',
+          adminGranted: false,
+          adminRevoked: false,
+        }),
+      })
+    );
     expect(res.body.data.user.role).toBe('MEMBER');
-    expect(res.body.data.user.email).toBe('mem@test.com');
-    expect(res.body.data.member.id).toBe(20);
+    expect(res.body.data.user.canAccessAdmin).toBe(false);
+    expect(res.body.data.token).toBeUndefined();
+    expect(res.cookies.gymverse_sid?.opts.httpOnly).toBe(true);
   });
 
-  it('rejects duplicate email with 409', async () => {
-    (prisma.user.findUnique as any).mockResolvedValue({ id: 1, email: 'mem@test.com' });
+  it('rejects weak registration password and duplicate email cleanly', async () => {
+    const weakRes = makeRes();
+    await register(
+      {
+        headers: {},
+        body: {
+          email: 'weak@test.com',
+          password: 'short',
+          firstName: 'A',
+          lastName: 'B',
+          phone: '9999999999',
+          dateOfBirth: '1998-01-01',
+          gender: 'MALE',
+        },
+      } as any,
+      weakRes
+    );
+    expect(weakRes.statusCode).toBe(400);
 
+    (prisma.user.findUnique as any).mockResolvedValue({ id: 1, email: 'mem@test.com' });
+    const dupRes = makeRes();
+    await register(
+      {
+        headers: {},
+        body: {
+          email: 'mem@test.com',
+          password: 'StrongPass123!',
+          firstName: 'A',
+          lastName: 'B',
+          phone: '9999999999',
+          dateOfBirth: '1998-01-01',
+          gender: 'MALE',
+        },
+      } as any,
+      dupRes
+    );
+    expect(dupRes.statusCode).toBe(409);
+  });
+
+  it('unified login supports MEMBER, TRAINER, and approved ADMIN via same endpoint with rememberMe cookie behavior', async () => {
+    const hash = await hashPassword('PassWord123!');
+
+    (prisma.user.findUnique as any).mockResolvedValueOnce({
+      id: 2,
+      email: 'member@test.com',
+      passwordHash: hash,
+      role: 'MEMBER',
+      isActive: true,
+      adminGranted: false,
+      adminRevoked: false,
+      member: { id: 2, firstName: 'Jane' },
+      trainer: null,
+    });
+    const memRes = makeRes();
+    await login({ headers: {}, body: { email: 'member@test.com', password: 'PassWord123!', rememberMe: false } } as any, memRes);
+    expect(memRes.statusCode).toBe(200);
+    expect(memRes.body.data.user.canAccessAdmin).toBe(false);
+    // Remember Me off -> session cookie (no maxAge)
+    expect(memRes.cookies.gymverse_sid.opts.maxAge).toBeUndefined();
+
+    (prisma.user.findUnique as any).mockResolvedValueOnce({
+      id: 3,
+      email: 'coach@test.com',
+      passwordHash: hash,
+      role: 'TRAINER',
+      isActive: true,
+      adminGranted: true,
+      adminRevoked: false,
+      member: null,
+      trainer: { id: 7, name: 'Coach K' },
+    });
+    const approvedTrainerRes = makeRes();
+    await login({ headers: {}, body: { email: 'coach@test.com', password: 'PassWord123!', rememberMe: true } } as any, approvedTrainerRes);
+    expect(approvedTrainerRes.statusCode).toBe(200);
+    expect(approvedTrainerRes.body.data.user.canAccessAdmin).toBe(true);
+    expect(approvedTrainerRes.body.data.trainer.id).toBe(7);
+    expect(approvedTrainerRes.cookies.gymverse_sid.opts.maxAge).toBeGreaterThan(0);
+
+    // Revoked legacy ADMIN retains role ADMIN but loses canAccessAdmin immediately
+    (prisma.user.findUnique as any).mockResolvedValueOnce({
+      id: 1,
+      email: 'legacy@test.com',
+      passwordHash: hash,
+      role: 'ADMIN',
+      isActive: true,
+      adminGranted: false,
+      adminRevoked: true,
+      member: null,
+      trainer: null,
+    });
+    const revokedAdminRes = makeRes();
+    await login({ headers: {}, body: { email: 'legacy@test.com', password: 'PassWord123!' } } as any, revokedAdminRes);
+    expect(revokedAdminRes.statusCode).toBe(200);
+    expect(revokedAdminRes.body.data.user.canAccessAdmin).toBe(false);
+  });
+
+  it('csrfProtection blocks mutating cookie requests from untrusted Origin', () => {
     const req: any = {
-      body: {
-        email: 'mem@test.com',
-        password: 'password123',
-        firstName: 'John',
-        lastName: 'Doe',
-        phone: '9999999999',
-        dateOfBirth: '1998-01-01',
-        gender: 'MALE',
+      method: 'POST',
+      headers: {
+        cookie: 'gymverse_sid=abc; gymverse_csrf=xyz',
+        origin: 'https://evil-attacker.example',
       },
     };
     const res = makeRes();
-
-    await register(req, res);
-
-    expect(res.statusCode).toBe(409);
-    expect(res.body.success).toBe(false);
-    expect(res.body.error).toBe('Email already registered');
-  });
-
-  it('member login accepts MEMBER and rejects ADMIN with redirect message', async () => {
-    (prisma.user.findUnique as any).mockResolvedValueOnce({
-      id: 2,
-      email: 'demo@gymverse.com',
-      passwordHash: 'hashed-pw',
-      role: 'MEMBER',
-      isActive: true,
-      member: { id: 2, firstName: 'Demo', lastName: 'Member' },
-    });
-
-    const memberRes = makeRes();
-    await login({ body: { email: 'demo@gymverse.com', password: 'member123' } } as any, memberRes);
-    expect(memberRes.statusCode).toBe(200);
-    expect(memberRes.body.data.user.role).toBe('MEMBER');
-
-    (prisma.user.findUnique as any).mockResolvedValueOnce({
-      id: 1,
-      email: 'admin@gymverse.com',
-      passwordHash: 'hashed-pw',
-      role: 'ADMIN',
-      isActive: true,
-      member: null,
-    });
-
-    const adminOnMemberRes = makeRes();
-    await login({ body: { email: 'admin@gymverse.com', password: 'admin123' } } as any, adminOnMemberRes);
-    expect(adminOnMemberRes.statusCode).toBe(403);
-    expect(adminOnMemberRes.body.error).toBe('Please use the admin sign-in page.');
-  });
-
-  it('admin login accepts ADMIN and rejects MEMBER with staff-only message', async () => {
-    (prisma.user.findUnique as any).mockResolvedValueOnce({
-      id: 1,
-      email: 'admin@gymverse.com',
-      passwordHash: 'hashed-pw',
-      role: 'ADMIN',
-      isActive: true,
-      member: null,
-    });
-
-    const adminRes = makeRes();
-    await adminLogin({ body: { email: 'admin@gymverse.com', password: 'admin123' } } as any, adminRes);
-    expect(adminRes.statusCode).toBe(200);
-    expect(adminRes.body.data.user.role).toBe('ADMIN');
-
-    (prisma.user.findUnique as any).mockResolvedValueOnce({
-      id: 2,
-      email: 'demo@gymverse.com',
-      passwordHash: 'hashed-pw',
-      role: 'MEMBER',
-      isActive: true,
-      member: { id: 2 },
-    });
-
-    const memberOnAdminRes = makeRes();
-    await adminLogin({ body: { email: 'demo@gymverse.com', password: 'member123' } } as any, memberOnAdminRes);
-    expect(memberOnAdminRes.statusCode).toBe(403);
-    expect(memberOnAdminRes.body.error).toBe('Access denied. This page is for authorized staff only.');
-  });
-
-  it('returns the same generic error for wrong password regardless of account role', async () => {
-    (bcrypt.compare as any).mockResolvedValue(false);
-    (prisma.user.findUnique as any).mockResolvedValue({
-      id: 1,
-      email: 'admin@gymverse.com',
-      passwordHash: 'hashed-pw',
-      role: 'ADMIN',
-      isActive: true,
-    });
-
-    const resOnMember = makeRes();
-    await login({ body: { email: 'admin@gymverse.com', password: 'wrong' } } as any, resOnMember);
-    expect(resOnMember.statusCode).toBe(401);
-    expect(resOnMember.body.error).toBe('Invalid email or password');
-
-    const resOnAdmin = makeRes();
-    await adminLogin({ body: { email: 'admin@gymverse.com', password: 'wrong' } } as any, resOnAdmin);
-    expect(resOnAdmin.statusCode).toBe(401);
-    expect(resOnAdmin.body.error).toBe('Invalid email or password');
-  });
-});
-
-describe('auth.routes — rate limiting', () => {
-  const app = express();
-  app.use(express.json());
-  app.use('/api/auth', authRoutes);
-
-  beforeEach(() => {
-    vi.clearAllMocks();
-    resetRateLimits();
-  });
-
-  it('rate-limits /api/auth/admin/login after 5 failed attempts per IP and email', async () => {
-    (prisma.user.findUnique as any).mockResolvedValue({
-      id: 1,
-      email: 'admin@gymverse.com',
-      passwordHash: 'hashed-pw',
-      role: 'ADMIN',
-      isActive: true,
-    });
-    (bcrypt.compare as any).mockResolvedValue(false);
-
-    for (let i = 0; i < 5; i++) {
-      const res = await request(app)
-        .post('/api/auth/admin/login')
-        .send({ email: 'admin@gymverse.com', password: 'wrong' });
-      expect(res.status).toBe(401);
-    }
-
-    const blocked = await request(app)
-      .post('/api/auth/admin/login')
-      .send({ email: 'admin@gymverse.com', password: 'wrong' });
-    expect(blocked.status).toBe(429);
-    expect(blocked.body.error).toMatch(/too many failed admin sign-in attempts/i);
+    const next = vi.fn();
+    csrfProtection(req, res, next);
+    expect(res.statusCode).toBe(403);
+    expect(next).not.toHaveBeenCalled();
   });
 
   it('rate-limits /api/auth/login after 5 failed attempts per IP and email', async () => {
-    (prisma.user.findUnique as any).mockResolvedValue(null);
+    const app = express();
+    app.use(express.json());
+    app.use('/api/auth', authRoutes);
+
+    const hash = await hashPassword('CorrectPass123!');
+    (prisma.user.findUnique as any).mockResolvedValue({
+      id: 1,
+      email: 'rate@test.com',
+      passwordHash: hash,
+      role: 'MEMBER',
+      isActive: true,
+      member: { id: 1 },
+    });
 
     for (let i = 0; i < 5; i++) {
-      const res = await request(app)
+      const r = await request(app)
         .post('/api/auth/login')
-        .send({ email: 'nobody@gymverse.com', password: 'wrong' });
-      expect(res.status).toBe(401);
+        .send({ email: 'rate@test.com', password: 'WrongPassword1!' });
+      expect(r.status).toBe(401);
     }
 
     const blocked = await request(app)
       .post('/api/auth/login')
-      .send({ email: 'nobody@gymverse.com', password: 'wrong' });
+      .send({ email: 'rate@test.com', password: 'CorrectPass123!' });
     expect(blocked.status).toBe(429);
-    expect(blocked.body.error).toMatch(/too many failed login attempts/i);
   });
 });

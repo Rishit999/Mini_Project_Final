@@ -2,8 +2,8 @@
 // Tests the booking rule engine (membership, expiry, dues, capacity, conflict, zone, advance window, daily & weekly limits)
 // and shared membershipBenefits pricing/trainer calculations.
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { addDays, startOfDay } from 'date-fns';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { addDays } from 'date-fns';
 
 // Mock Prisma so tests run without a DB
 vi.mock('../config/database', () => ({
@@ -11,7 +11,7 @@ vi.mock('../config/database', () => ({
     gymRule: { findMany: vi.fn() },
     membership: { findFirst: vi.fn() },
     gymSlot: { findUnique: vi.fn() },
-    slotBooking: { findFirst: vi.fn(), count: vi.fn() },
+    slotBooking: { findFirst: vi.fn(), findMany: vi.fn(), count: vi.fn() },
   },
 }));
 
@@ -46,9 +46,10 @@ const availableSlot = {
   capacity: 20,
   bookedCount: 5,
   status: 'AVAILABLE',
-  date: startOfDay(new Date()),
+  date: new Date('2026-12-13T00:00:00.000Z'),
   startTime: '09:00',
-  section: { name: 'Cardio Zone', type: 'CARDIO' },
+  endTime: '10:00',
+  section: { name: 'Cardio Zone', type: 'CARDIO', isActive: true },
 };
 
 describe('BookingRuleEngine — ENGINE 2 + Membership Benefits', () => {
@@ -57,15 +58,23 @@ describe('BookingRuleEngine — ENGINE 2 + Membership Benefits', () => {
   beforeEach(() => {
     engine = new BookingRuleEngine();
     vi.clearAllMocks();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-12-13T08:00:00+05:30'));
     (prisma.gymRule.findMany as any).mockResolvedValue(mockRules);
     (prisma.slotBooking.count as any).mockResolvedValue(0);
+    (prisma.slotBooking.findMany as any).mockResolvedValue([]);
+    (prisma.membership.findFirst as any).mockResolvedValue(null);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('Pay-as-you-go PASS — user with no membership is eligible across all zones', async () => {
     (prisma.membership.findFirst as any).mockResolvedValue(null);
     (prisma.gymSlot.findUnique as any).mockResolvedValue({
       ...availableSlot,
-      section: { name: 'Weight Training', type: 'WEIGHTS' },
+      section: { name: 'Weight Training', type: 'WEIGHTS', isActive: true },
     });
     (prisma.slotBooking.findFirst as any).mockResolvedValue(null);
 
@@ -83,7 +92,7 @@ describe('BookingRuleEngine — ENGINE 2 + Membership Benefits', () => {
     // Even Weight Training (normally blocked for active BASIC) is allowed for expired pay-as-you-go
     (prisma.gymSlot.findUnique as any).mockResolvedValue({
       ...availableSlot,
-      section: { name: 'Weight Training', type: 'WEIGHTS' },
+      section: { name: 'Weight Training', type: 'WEIGHTS', isActive: true },
     });
     (prisma.slotBooking.findFirst as any).mockResolvedValue(null);
 
@@ -98,7 +107,7 @@ describe('BookingRuleEngine — ENGINE 2 + Membership Benefits', () => {
     // Past date rejected
     (prisma.gymSlot.findUnique as any).mockResolvedValue({
       ...availableSlot,
-      date: addDays(startOfDay(new Date()), -1),
+      date: addDays(new Date('2026-12-13T00:00:00.000Z'), -1),
     });
     const pastRes = await engine.validate(1, 1);
     expect(pastRes.eligible).toBe(false);
@@ -107,7 +116,7 @@ describe('BookingRuleEngine — ENGINE 2 + Membership Benefits', () => {
     // Beyond global BOOKING_ADVANCE_DAYS (7) rejected
     (prisma.gymSlot.findUnique as any).mockResolvedValue({
       ...availableSlot,
-      date: addDays(startOfDay(new Date()), 8),
+      date: addDays(new Date('2026-12-13T00:00:00.000Z'), 8),
     });
     const advRes = await engine.validate(1, 1);
     expect(advRes.eligible).toBe(false);
@@ -144,9 +153,10 @@ describe('BookingRuleEngine — ENGINE 2 + Membership Benefits', () => {
   it('Rule 5 FAIL — conflicting booking', async () => {
     (prisma.membership.findFirst as any).mockResolvedValue(activeMembership);
     (prisma.gymSlot.findUnique as any).mockResolvedValue(availableSlot);
-    (prisma.slotBooking.findFirst as any)
-      .mockResolvedValueOnce(null) // no duplicate
-      .mockResolvedValueOnce({ id: 99 }); // time conflict
+    (prisma.slotBooking.findFirst as any).mockResolvedValueOnce(null); // no duplicate
+    (prisma.slotBooking.findMany as any).mockResolvedValueOnce([
+      { id: 99, slot: { startTime: '09:00', endTime: '10:00', date: availableSlot.date } },
+    ]);
     const result = await engine.validate(1, 1);
     expect(result.eligible).toBe(false);
     expect(result.failedRule).toBe('ConflictingBookingRule');
@@ -183,14 +193,14 @@ describe('BookingRuleEngine — ENGINE 2 + Membership Benefits', () => {
 
     (prisma.gymSlot.findUnique as any).mockResolvedValue({
       ...availableSlot,
-      section: { name: 'Cardio Zone', type: 'CARDIO' },
+      section: { name: 'Cardio Zone', type: 'CARDIO', isActive: true },
     });
     const cardioRes = await engine.validate(1, 1);
     expect(cardioRes.eligible).toBe(true);
 
     (prisma.gymSlot.findUnique as any).mockResolvedValue({
       ...availableSlot,
-      section: { name: 'Weight Training', type: 'WEIGHTS' },
+      section: { name: 'Weight Training', type: 'WEIGHTS', isActive: true },
     });
     const weightsRes = await engine.validate(1, 1);
     expect(weightsRes.eligible).toBe(false);
@@ -219,13 +229,13 @@ describe('BookingRuleEngine — ENGINE 2 + Membership Benefits', () => {
     (prisma.membership.findFirst as any).mockResolvedValue({ ...activeMembership, tier: 'PREMIUM' });
     (prisma.gymSlot.findUnique as any).mockResolvedValue({
       ...availableSlot,
-      date: addDays(startOfDay(new Date()), 14),
+      date: addDays(new Date('2026-12-13T00:00:00.000Z'), 14),
     });
     expect((await engine.validate(1, 1)).eligible).toBe(true);
 
     (prisma.gymSlot.findUnique as any).mockResolvedValue({
       ...availableSlot,
-      date: addDays(startOfDay(new Date()), 15),
+      date: addDays(new Date('2026-12-13T00:00:00.000Z'), 15),
     });
     const prem15 = await engine.validate(1, 1);
     expect(prem15.eligible).toBe(false);
@@ -234,7 +244,7 @@ describe('BookingRuleEngine — ENGINE 2 + Membership Benefits', () => {
     (prisma.membership.findFirst as any).mockResolvedValue({ ...activeMembership, tier: 'vip' });
     (prisma.gymSlot.findUnique as any).mockResolvedValue({
       ...availableSlot,
-      date: addDays(startOfDay(new Date()), 30),
+      date: addDays(new Date('2026-12-13T00:00:00.000Z'), 30),
     });
     expect((await engine.validate(1, 1)).eligible).toBe(true);
   });
@@ -248,7 +258,7 @@ describe('BookingRuleEngine — ENGINE 2 + Membership Benefits', () => {
     (prisma.slotBooking.findFirst as any).mockResolvedValue(null);
     (prisma.gymSlot.findUnique as any).mockResolvedValue({
       ...availableSlot,
-      date: addDays(startOfDay(new Date()), 18),
+      date: addDays(new Date('2026-12-13T00:00:00.000Z'), 18),
     });
 
     expect((await engine.validate(1, 1)).eligible).toBe(true);

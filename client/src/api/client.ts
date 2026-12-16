@@ -2,73 +2,106 @@ import axios from 'axios';
 import { useAuthStore } from '../stores/authStore';
 import { getMockResponse } from './mockData';
 
+const DEMO_MODE_STORAGE_KEY = 'gymverse_demo_mode';
+const CSRF_COOKIE_NAME = 'gymverse_csrf';
+const MUTATING_METHODS = new Set(['post', 'put', 'patch', 'delete']);
+
+export function isExplicitDemoModeEnabled(): boolean {
+  try {
+    if ((import.meta as any).env?.VITE_DEMO_MODE === 'true') {
+      return true;
+    }
+    if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem(DEMO_MODE_STORAGE_KEY) === '1') {
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+export function setExplicitDemoMode(enabled: boolean): void {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      if (enabled) {
+        sessionStorage.setItem(DEMO_MODE_STORAGE_KEY, '1');
+      } else {
+        sessionStorage.removeItem(DEMO_MODE_STORAGE_KEY);
+      }
+    }
+  } catch {}
+}
+
+function readCookie(name: string): string | null {
+  try {
+    if (typeof document === 'undefined' || !document.cookie) return null;
+    for (const part of document.cookie.split(';')) {
+      const eq = part.indexOf('=');
+      if (eq <= 0) continue;
+      if (part.slice(0, eq).trim() === name) {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      }
+    }
+  } catch {}
+  return null;
+}
+
 const apiClient = axios.create({
   baseURL: '/api',
   headers: { 'Content-Type': 'application/json' },
-  timeout: 3000,
+  withCredentials: true,
+  timeout: 5000,
 });
 
-// Attach token to every request
+// Attach CSRF double-submit header on mutating cookie-authenticated requests
 apiClient.interceptors.request.use((config) => {
-  const token = useAuthStore.getState().token;
-  if (token) config.headers.Authorization = `Bearer ${token}`;
+  const method = String(config.method || 'get').toLowerCase();
+  if (MUTATING_METHODS.has(method)) {
+    const csrf = readCookie(CSRF_COOKIE_NAME);
+    if (csrf) {
+      config.headers['X-CSRF-Token'] = csrf;
+    }
+  }
   return config;
 });
 
-// Interceptor: use Demo Mock response ONLY when the app is in Demo Mode or backend is unreachable (never for live authenticated API errors)
+// Interceptor: use isolated Demo Mock response ONLY when explicitly enabled in dev/tests.
+// Never silently fall back to Demo Mode on live API outages or auth failures.
 apiClient.interceptors.response.use(
   (res) => res,
   (err) => {
     const reqUrl = String(err.config?.url || '');
     const isAuthAttempt =
       reqUrl.includes('/auth/login') ||
-      reqUrl.includes('/auth/admin/login') ||
-      reqUrl.includes('/auth/register');
+      reqUrl.includes('/auth/register') ||
+      reqUrl.includes('/auth/forgot-password') ||
+      reqUrl.includes('/auth/reset-password');
 
     const token = useAuthStore.getState().token;
     const isDemoSession = typeof token === 'string' && token.startsWith('jwt-token-');
-    const isLiveAuthenticatedUser = Boolean(token && !isDemoSession);
+    const isExplicitDemoEnv = isExplicitDemoModeEnabled();
 
-    // If backend 401 Unauthorized (never reload for Demo Mode tokens or during login/register)
     if (err.response?.status === 401 && !isAuthAttempt && !isDemoSession) {
-      const isAdminPath = typeof window !== 'undefined' && window.location.pathname.startsWith('/admin');
-      const isAdminUser = useAuthStore.getState().user?.role === 'ADMIN';
       useAuthStore.getState().logout();
-      window.location.href = isAdminPath || isAdminUser ? '/admin/login' : '/auth';
+      if (
+        typeof window !== 'undefined' &&
+        !window.location.pathname.startsWith('/auth') &&
+        !window.location.pathname.startsWith('/reset-password') &&
+        !window.location.pathname.startsWith('/forgot-password') &&
+        !window.location.pathname.startsWith('/check-email')
+      ) {
+        window.location.href = '/auth';
+      }
       return Promise.reject(err);
     }
 
-    // Express API errors always return a JSON object with `success: false` (or `error`).
-    // Vite's proxy offline error returns 500 with an empty or non-JSON body.
-    const hasExpressJsonError = Boolean(
-      err.response?.data &&
-      typeof err.response.data === 'object' &&
-      ('success' in err.response.data || 'error' in err.response.data)
-    );
-
-    const isNetworkOffline =
-      !err.response ||
-      err.code === 'ERR_NETWORK' ||
-      err.code === 'ECONNABORTED' ||
-      (err.response.status >= 500 && !hasExpressJsonError);
-
-    const isDbUnavailableForAuth =
-      isAuthAttempt &&
-      Boolean(
-        err.response &&
-        err.response.status >= 500
-      );
-
-    // Never silently switch a logged-in live user to mock data on 404 or 500 responses.
-    // When unauthenticated on login/register and DB/server is down (e.g. XAMPP not started), fall back seamlessly to Demo Mode.
-    const shouldUseMock =
-      isDemoSession || (!isLiveAuthenticatedUser && (isNetworkOffline || isDbUnavailableForAuth));
+    const shouldUseMock = isDemoSession || isExplicitDemoEnv;
 
     if (shouldUseMock) {
       console.warn(`[GYMVERSE Demo Mode] Using mock response for: ${err.config?.url}`);
       let reqData = err.config?.data;
       if (typeof reqData === 'string') {
-        try { reqData = JSON.parse(reqData); } catch {}
+        try {
+          reqData = JSON.parse(reqData);
+        } catch {}
       }
       if (!reqData && err.config?.params) {
         reqData = err.config.params;

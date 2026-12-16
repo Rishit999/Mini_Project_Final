@@ -1,30 +1,60 @@
 import { useState, useEffect, useRef } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Dumbbell, Eye, EyeOff, AlertCircle } from 'lucide-react';
+import { Dumbbell, Eye, EyeOff, AlertCircle, CheckCircle2 } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { authApi } from '../api/auth.api';
 import { useAuthStore } from '../stores/authStore';
+import PasswordStrengthIndicator from '../components/auth/PasswordStrengthIndicator';
+import { validateNewPassword } from '../../../shared/src/passwordPolicy';
+
+function getSafeRedirect(raw: string | null, fallback: string): string {
+  if (!raw) return fallback;
+  if (raw.startsWith('/') && !raw.startsWith('//')) return raw;
+  return fallback;
+}
 
 export default function AuthPage() {
   const [params] = useSearchParams();
-  const [tab, setTab] = useState<'login' | 'register'>(params.get('tab') === 'register' ? 'register' : 'login');
+  const location = useLocation();
+  const statusBanner = (location.state as { notice?: string } | null)?.notice || null;
+
+  const [tab, setTab] = useState<'login' | 'register'>(
+    params.get('tab') === 'register' ? 'register' : 'login'
+  );
   const [loading, setLoading] = useState(false);
   const [showPass, setShowPass] = useState(false);
+  const [showRegPass, setShowRegPass] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [registerError, setRegisterError] = useState<string | null>(null);
   const navigate = useNavigate();
-  const { setAuth, isAuthenticated, user } = useAuthStore();
+  const { setAuth, isAuthenticated, user, member, trainer } = useAuthStore();
   const manualRedirectRef = useRef(false);
+  const rawRedirect = params.get('redirect');
+  const redirectTarget = getSafeRedirect(rawRedirect, '/dashboard');
+
+  const computePostAuthDestination = (nextUser: { canAccessAdmin?: boolean; role?: string }, hasDashboard: boolean) => {
+    const canAdmin = Boolean(nextUser?.canAccessAdmin);
+    if (redirectTarget.startsWith('/admin')) {
+      return canAdmin ? redirectTarget : '/dashboard';
+    }
+    if (rawRedirect) {
+      return redirectTarget;
+    }
+    if (canAdmin && !hasDashboard) {
+      return '/admin';
+    }
+    return '/dashboard';
+  };
 
   useEffect(() => {
-    if (isAuthenticated && !manualRedirectRef.current) {
-      navigate(user?.role === 'ADMIN' ? '/admin' : '/dashboard');
+    if (isAuthenticated && user && !manualRedirectRef.current) {
+      const hasDashboard = Boolean(member || trainer || !user.canAccessAdmin);
+      navigate(computePostAuthDestination(user, hasDashboard), { replace: true });
     }
-  }, [isAuthenticated, user?.role, navigate]);
+  }, [isAuthenticated, user, member, trainer, navigate]);
 
-  // Form state (preserved on validation/server errors)
-  const [loginData, setLoginData] = useState({ email: '', password: '' });
+  const [loginData, setLoginData] = useState({ email: '', password: '', rememberMe: false });
   const [regData, setRegData] = useState({
     email: '',
     password: '',
@@ -37,7 +67,10 @@ export default function AuthPage() {
 
   const extractErrorMessage = (err: any, fallback: string) => {
     if (!err?.response || err?.code === 'ERR_NETWORK' || err?.code === 'ECONNABORTED') {
-      return 'Server not reachable';
+      return 'Service unavailable — server not reachable';
+    }
+    if (err.response?.status === 503 || err.response?.data?.code === 'DB_UNAVAILABLE') {
+      return 'Service unavailable — please try again shortly';
     }
     return err.response?.data?.error || fallback;
   };
@@ -47,11 +80,22 @@ export default function AuthPage() {
     setLoading(true);
     setLoginError(null);
     try {
-      const { data } = await authApi.login(loginData.email, loginData.password);
+      const { data } = await authApi.login(
+        loginData.email,
+        loginData.password,
+        loginData.rememberMe
+      );
+      const nextUser = data.data.user;
+      const nextMember = data.data.member || null;
+      const nextTrainer = data.data.trainer || null;
       manualRedirectRef.current = true;
-      setAuth(data.data.token, data.data.user, data.data.member);
-      toast.success(`Welcome back, ${data.data.member?.firstName || 'Member'}!`);
-      navigate('/dashboard');
+      setAuth(nextUser, nextMember, nextTrainer);
+      setLoginData({ email: '', password: '', rememberMe: false });
+      toast.success(
+        `Welcome back, ${nextMember?.firstName || nextTrainer?.name || 'User'}!`
+      );
+      const hasDashboard = Boolean(nextMember || nextTrainer);
+      navigate(computePostAuthDestination(nextUser, hasDashboard), { replace: true });
     } catch (err: any) {
       const msg = extractErrorMessage(err, 'Login failed');
       setLoginError(msg);
@@ -63,14 +107,22 @@ export default function AuthPage() {
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLoading(true);
     setRegisterError(null);
+
+    const pwValidation = validateNewPassword(regData.password);
+    if (!pwValidation.valid) {
+      setRegisterError(pwValidation.errors[0]);
+      return;
+    }
+
+    setLoading(true);
     try {
       const { data } = await authApi.register(regData);
       manualRedirectRef.current = true;
-      setAuth(data.data.token, data.data.user, data.data.member);
-      toast.success('Welcome to GYMVERSE! 🏋️');
-      navigate('/membership');
+      setAuth(data.data.user, data.data.member, null);
+      setRegData((prev) => ({ ...prev, password: '' }));
+      toast.success('Welcome to GYMVERSE!');
+      navigate(rawRedirect ? redirectTarget : '/membership', { replace: true });
     } catch (err: any) {
       const msg = extractErrorMessage(err, 'Registration failed');
       setRegisterError(msg);
@@ -82,8 +134,11 @@ export default function AuthPage() {
 
   return (
     <div className="min-h-screen bg-[#101113] flex items-center justify-center px-4 py-20 text-[#F5F5F5]">
-      <motion.div initial={{ opacity: 0, scale: 0.95 }} animate={{ opacity: 1, scale: 1 }} className="w-full max-w-md">
-        {/* Logo */}
+      <motion.div
+        initial={{ opacity: 0, scale: 0.95 }}
+        animate={{ opacity: 1, scale: 1 }}
+        className="w-full max-w-md"
+      >
         <div className="text-center mb-8">
           <div className="inline-flex items-center gap-2.5 mb-3">
             <div className="w-10 h-10 rounded-xl flex items-center justify-center bg-[#F0323C] shadow-sm">
@@ -92,10 +147,20 @@ export default function AuthPage() {
             <span className="font-display text-2xl font-bold text-white tracking-wider">GYMVERSE</span>
             <span className="text-xs font-display text-[#F0323C] font-semibold">3D</span>
           </div>
-          <p className="text-[#A3A6AB] text-sm">Your fitness journey starts here</p>
+          <p className="text-[#A3A6AB] text-sm">Sign in to your GymVerse account</p>
         </div>
 
         <div className="bg-[#1A1B1E] border border-[#2A2C30] rounded-xl p-8 shadow-xl">
+          {statusBanner && (
+            <div
+              role="status"
+              className="mb-5 bg-[#34D399]/10 border border-[#34D399]/30 text-[#34D399] text-xs rounded-lg p-3 flex items-center gap-2"
+            >
+              <CheckCircle2 size={15} className="shrink-0" />
+              <span>{statusBanner}</span>
+            </div>
+          )}
+
           {/* Tabs */}
           <div className="flex rounded-lg overflow-hidden mb-8 bg-[#101113] border border-[#2A2C30] p-1">
             {(['login', 'register'] as const).map((t) => (
@@ -111,7 +176,7 @@ export default function AuthPage() {
                   tab === t ? 'bg-[#F0323C] text-white shadow-sm' : 'text-[#A3A6AB] hover:text-white'
                 }`}
               >
-                {t === 'login' ? 'Login' : 'Register'}
+                {t === 'login' ? 'Sign In' : 'Register'}
               </button>
             ))}
           </div>
@@ -135,10 +200,16 @@ export default function AuthPage() {
                     <span>{loginError}</span>
                   </div>
                 )}
+
                 <div>
-                  <label className="block text-xs text-[#A3A6AB] mb-2 font-medium">Email Address</label>
+                  <label htmlFor="login-email" className="block text-xs text-[#A3A6AB] mb-2 font-medium">
+                    Email Address
+                  </label>
                   <input
+                    id="login-email"
+                    name="email"
                     type="email"
+                    autoComplete="username"
                     required
                     className="input-field"
                     placeholder="you@example.com"
@@ -146,11 +217,25 @@ export default function AuthPage() {
                     onChange={(e) => setLoginData({ ...loginData, email: e.target.value })}
                   />
                 </div>
+
                 <div>
-                  <label className="block text-xs text-[#A3A6AB] mb-2 font-medium">Password</label>
+                  <div className="flex items-center justify-between mb-2">
+                    <label htmlFor="login-password" className="block text-xs text-[#A3A6AB] font-medium">
+                      Password
+                    </label>
+                    <Link
+                      to="/forgot-password"
+                      className="text-xs text-[#F0323C] hover:underline font-medium"
+                    >
+                      Forgot password?
+                    </Link>
+                  </div>
                   <div className="relative">
                     <input
+                      id="login-password"
+                      name="password"
                       type={showPass ? 'text' : 'password'}
+                      autoComplete="current-password"
                       required
                       className="input-field pr-10"
                       placeholder="••••••••"
@@ -159,6 +244,7 @@ export default function AuthPage() {
                     />
                     <button
                       type="button"
+                      aria-label={showPass ? 'Hide password' : 'Show password'}
                       onClick={() => setShowPass(!showPass)}
                       className="absolute right-3 top-3 text-[#A3A6AB] hover:text-white"
                     >
@@ -166,11 +252,24 @@ export default function AuthPage() {
                     </button>
                   </div>
                 </div>
-                <div className="bg-[#101113] rounded-lg p-3 text-xs text-[#A3A6AB] border border-[#2A2C30]">
-                  <strong className="text-[#F0323C]">Demo member credentials:</strong>
-                  <br />
-                  demo@gymverse.com / member123
+
+                <div className="space-y-1">
+                  <label className="flex items-center gap-2 text-xs text-[#F5F5F5] cursor-pointer select-none">
+                    <input
+                      id="remember-me"
+                      name="rememberMe"
+                      type="checkbox"
+                      checked={loginData.rememberMe}
+                      onChange={(e) => setLoginData({ ...loginData, rememberMe: e.target.checked })}
+                      className="rounded border-[#2A2C30] bg-[#101113] text-[#F0323C] focus:ring-[#F0323C]"
+                    />
+                    <span>Remember me on this device</span>
+                  </label>
+                  <p className="text-[11px] text-[#A3A6AB] pl-5">
+                    Leave unchecked on shared or public computers.
+                  </p>
                 </div>
+
                 <motion.button
                   whileHover={{ scale: 1.02 }}
                   whileTap={{ scale: 0.98 }}
@@ -178,7 +277,7 @@ export default function AuthPage() {
                   disabled={loading}
                   className="btn-primary w-full py-3 disabled:opacity-50"
                 >
-                  {loading ? 'Logging in...' : 'Login to GYMVERSE'}
+                  {loading ? 'Signing in...' : 'Sign In'}
                 </motion.button>
               </motion.form>
             ) : (
@@ -201,9 +300,14 @@ export default function AuthPage() {
                 )}
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs text-[#A3A6AB] mb-1">First Name</label>
+                    <label htmlFor="reg-first-name" className="block text-xs text-[#A3A6AB] mb-1">
+                      First Name
+                    </label>
                     <input
+                      id="reg-first-name"
+                      name="firstName"
                       type="text"
+                      autoComplete="given-name"
                       required
                       className="input-field"
                       placeholder="John"
@@ -212,9 +316,14 @@ export default function AuthPage() {
                     />
                   </div>
                   <div>
-                    <label className="block text-xs text-[#A3A6AB] mb-1">Last Name</label>
+                    <label htmlFor="reg-last-name" className="block text-xs text-[#A3A6AB] mb-1">
+                      Last Name
+                    </label>
                     <input
+                      id="reg-last-name"
+                      name="lastName"
                       type="text"
+                      autoComplete="family-name"
                       required
                       className="input-field"
                       placeholder="Doe"
@@ -224,9 +333,14 @@ export default function AuthPage() {
                   </div>
                 </div>
                 <div>
-                  <label className="block text-xs text-[#A3A6AB] mb-1">Email</label>
+                  <label htmlFor="reg-email" className="block text-xs text-[#A3A6AB] mb-1">
+                    Email
+                  </label>
                   <input
+                    id="reg-email"
+                    name="email"
                     type="email"
+                    autoComplete="username"
                     required
                     className="input-field"
                     placeholder="you@example.com"
@@ -235,21 +349,42 @@ export default function AuthPage() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-[#A3A6AB] mb-1">Password</label>
-                  <input
-                    type="password"
-                    required
-                    minLength={6}
-                    className="input-field"
-                    placeholder="Min. 6 characters"
-                    value={regData.password}
-                    onChange={(e) => setRegData({ ...regData, password: e.target.value })}
-                  />
+                  <label htmlFor="reg-password" className="block text-xs text-[#A3A6AB] mb-1">
+                    Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="reg-password"
+                      name="password"
+                      type={showRegPass ? 'text' : 'password'}
+                      autoComplete="new-password"
+                      required
+                      minLength={8}
+                      className="input-field pr-10"
+                      placeholder="Create a strong password"
+                      value={regData.password}
+                      onChange={(e) => setRegData({ ...regData, password: e.target.value })}
+                    />
+                    <button
+                      type="button"
+                      aria-label={showRegPass ? 'Hide password' : 'Show password'}
+                      onClick={() => setShowRegPass(!showRegPass)}
+                      className="absolute right-3 top-3 text-[#A3A6AB] hover:text-white"
+                    >
+                      {showRegPass ? <EyeOff size={16} /> : <Eye size={16} />}
+                    </button>
+                  </div>
+                  <PasswordStrengthIndicator password={regData.password} />
                 </div>
                 <div>
-                  <label className="block text-xs text-[#A3A6AB] mb-1">Phone</label>
+                  <label htmlFor="reg-phone" className="block text-xs text-[#A3A6AB] mb-1">
+                    Phone
+                  </label>
                   <input
+                    id="reg-phone"
+                    name="phone"
                     type="tel"
+                    autoComplete="tel"
                     required
                     className="input-field"
                     placeholder="+91-9876543210"
@@ -259,8 +394,12 @@ export default function AuthPage() {
                 </div>
                 <div className="grid grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-xs text-[#A3A6AB] mb-1">Date of Birth</label>
+                    <label htmlFor="reg-dob" className="block text-xs text-[#A3A6AB] mb-1">
+                      Date of Birth
+                    </label>
                     <input
+                      id="reg-dob"
+                      name="dateOfBirth"
                       type="date"
                       required
                       className="input-field"
@@ -269,8 +408,12 @@ export default function AuthPage() {
                     />
                   </div>
                   <div>
-                    <label className="block text-xs text-[#A3A6AB] mb-1">Gender</label>
+                    <label htmlFor="reg-gender" className="block text-xs text-[#A3A6AB] mb-1">
+                      Gender
+                    </label>
                     <select
+                      id="reg-gender"
+                      name="gender"
                       className="input-field"
                       value={regData.gender}
                       onChange={(e) => setRegData({ ...regData, gender: e.target.value })}

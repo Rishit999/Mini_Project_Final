@@ -1,4 +1,4 @@
-import { useState, useMemo } from 'react';
+import { useState, useMemo, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import {
   CreditCard,
@@ -16,7 +16,7 @@ import {
   Dumbbell,
 } from 'lucide-react';
 import { QRCodeSVG } from 'qrcode.react';
-import { bookingApi } from '../../api/booking.api';
+import { membershipApi } from '../../api/gym.api';
 import toast from 'react-hot-toast';
 
 const AVAILABLE_COUPONS = [
@@ -47,6 +47,8 @@ interface PaymentCheckoutModalProps {
   itemSubtitle: string;
   badgeText?: string;
   basePrice: number;
+  membershipTier?: string;
+  durationMonths?: number;
   addonFee?: number;
   addonLabel?: string;
   onPay: (paymentMethod: 'UPI' | 'CARD' | 'NET_BANKING', couponCode?: string) => Promise<void>;
@@ -62,6 +64,8 @@ export default function PaymentCheckoutModal({
   itemSubtitle,
   badgeText,
   basePrice,
+  membershipTier,
+  durationMonths = 1,
   addonFee = 0,
   addonLabel,
   onPay,
@@ -74,6 +78,14 @@ export default function PaymentCheckoutModal({
   const [validatingCoupon, setValidatingCoupon] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState<'UPI' | 'CARD' | 'NET_BANKING'>('UPI');
   const [upiId] = useState('member@oksbi');
+
+  useEffect(() => {
+    if (!isOpen) {
+      setAppliedCoupon(null);
+      setCouponCode('');
+      setCouponError(null);
+    }
+  }, [isOpen, itemTitle, basePrice]);
 
   const subtotal = basePrice + (addonFee || 0);
 
@@ -95,7 +107,12 @@ export default function PaymentCheckoutModal({
     setCouponError(null);
 
     try {
-      const res = await bookingApi.validateCoupon({ code, slotId: 101 });
+      const tierToValidate = membershipTier || itemTitle.replace(/\s+Membership$/i, '').trim().toUpperCase();
+      const res = await membershipApi.validateCoupon({
+        code,
+        tier: tierToValidate,
+        durationMonths,
+      });
       if (res.data?.data) {
         setAppliedCoupon(res.data.data);
         setCouponCode(code);

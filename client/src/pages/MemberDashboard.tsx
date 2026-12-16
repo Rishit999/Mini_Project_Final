@@ -2,31 +2,67 @@ import { useEffect, useState, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
 import { Calendar, Trophy, Flame, Zap, ChevronRight, Clock, AlertCircle, RotateCw } from 'lucide-react';
-import { format, differenceInDays } from 'date-fns';
+import { format, differenceInCalendarDays } from 'date-fns';
 import Navbar from '../components/layout/Navbar';
+import AdminAccessSection from '../components/dashboard/AdminAccessSection';
 import { useAuthStore } from '../stores/authStore';
 import { memberApi, membershipApi, achievementApi } from '../api/gym.api';
 import { bookingApi } from '../api/booking.api';
 import toast from 'react-hot-toast';
 import { getMembershipBenefits } from '../../../shared/src/membershipBenefits';
+import { getGymCalendarYmd, gymWallTimeToUtcMs } from '../../../shared/src/gymTime';
+import { getGymPolicy } from '../../../shared/src/policyConfig';
+
+function parseYmdAsUtcDate(ymd: string): Date {
+  const [y, m, d] = ymd.split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d));
+}
 
 export default function MemberDashboard() {
-  const { member, user, activeMembership, setActiveMembership } = useAuthStore();
+  const { member, trainer, user, activeMembership, setActiveMembership } = useAuthStore();
   const navigate = useNavigate();
   const [stats, setStats] = useState<any>(null);
   const [membership, setMembership] = useState<any>(activeMembership || null);
   const [achievements, setAchievements] = useState<any[]>([]);
+  const [allAchievements, setAllAchievements] = useState<any[]>([]);
+  const [showAllAchievements, setShowAllAchievements] = useState(false);
   const [upcomingBookings, setUpcomingBookings] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
   const loadData = useCallback(() => {
-    if (user?.role === 'ADMIN') {
+    if (user?.canAccessAdmin && !member && !trainer) {
       navigate('/admin', { replace: true });
       return;
     }
 
     if (!member?.id) {
+      if (trainer?.id) {
+        setLoading(true);
+        setError(null);
+        bookingApi
+          .getBookings()
+          .then((res) => {
+            const gymTz = getGymPolicy().gymTimeZone;
+            const nowMs = Date.now();
+            const list = res.data?.data || [];
+            setUpcomingBookings(
+              list.filter((b: any) => {
+                if (b.status !== 'CONFIRMED') return false;
+                if (!b.slot?.date || !b.slot?.endTime) return true;
+                try {
+                  const slotYmd = getGymCalendarYmd(new Date(b.slot.date), gymTz);
+                  return gymWallTimeToUtcMs(slotYmd, b.slot.endTime, gymTz) > nowMs;
+                } catch {
+                  return false;
+                }
+              })
+            );
+          })
+          .catch(() => {})
+          .finally(() => setLoading(false));
+        return;
+      }
       setLoading(false);
       return;
     }
@@ -41,29 +77,57 @@ export default function MemberDashboard() {
       bookingApi.getBookings(),
     ]).then(([statsRes, memRes, achRes, bookingsRes]) => {
       setStats(statsRes.data.data);
-      const active = memRes.data.data?.find((m: any) => m.status === 'ACTIVE');
+      const memList = memRes.data.data || [];
+      const gymTz = getGymPolicy().gymTimeZone;
+      const todayYmd = getGymCalendarYmd(new Date(), gymTz);
+      const active = memList.find((m: any) => {
+        if (String(m.status).toUpperCase() !== 'ACTIVE') return false;
+        if (!m.endDate) return true;
+        return getGymCalendarYmd(new Date(m.endDate), gymTz) >= todayYmd;
+      }) || null;
       setMembership(active);
-      if (active) setActiveMembership(active);
-      setAchievements((achRes.data.data || []).slice(0, 4));
+      setActiveMembership(active);
+      setAchievements(achRes.data.data || []);
 
       const allBookings = bookingsRes.data.data || [];
-      const confirmed = allBookings.filter((b: any) => b.status === 'CONFIRMED');
+      const nowMs = Date.now();
+      const confirmed = allBookings.filter((b: any) => {
+        if (b.status !== 'CONFIRMED') return false;
+        if (!b.slot?.date || !b.slot?.endTime) return true;
+        try {
+          const slotYmd = getGymCalendarYmd(new Date(b.slot.date), gymTz);
+          return gymWallTimeToUtcMs(slotYmd, b.slot.endTime, gymTz) > nowMs;
+        } catch {
+          return false;
+        }
+      });
       setUpcomingBookings(confirmed);
     }).catch((err: any) => {
       const errMsg = err?.response?.data?.error || 'Failed to load member dashboard';
       setError(errMsg);
       toast.error(errMsg);
     }).finally(() => setLoading(false));
-  }, [member?.id, user?.role, navigate, setActiveMembership]);
+  }, [member?.id, trainer?.id, user?.canAccessAdmin, navigate, setActiveMembership]);
 
   useEffect(() => {
     loadData();
   }, [loadData]);
 
-  const currentMembership = activeMembership || membership;
-  const daysLeft = currentMembership?.endDate ? differenceInDays(new Date(currentMembership.endDate), new Date()) : 0;
-  const isExpiringSoon = daysLeft <= 7 && daysLeft > 0;
-  const isExpired = currentMembership && daysLeft <= 0;
+  const currentMembership = membership ?? activeMembership;
+  const gymTz = getGymPolicy().gymTimeZone;
+  const todayYmd = getGymCalendarYmd(new Date(), gymTz);
+  const endYmd = currentMembership?.endDate
+    ? getGymCalendarYmd(new Date(currentMembership.endDate), gymTz)
+    : null;
+  const startYmd = currentMembership?.startDate
+    ? getGymCalendarYmd(new Date(currentMembership.startDate), gymTz)
+    : null;
+  const daysLeft = endYmd
+    ? differenceInCalendarDays(parseYmdAsUtcDate(endYmd), parseYmdAsUtcDate(todayYmd))
+    : 0;
+  const isFutureStart = Boolean(startYmd && startYmd > todayYmd);
+  const isExpiringSoon = !isFutureStart && daysLeft <= 7 && daysLeft >= 0;
+  const isExpired = Boolean(currentMembership && endYmd && daysLeft < 0);
 
   const fallbackBenefits = currentMembership && !isExpired ? getMembershipBenefits(currentMembership.tier) : null;
   const benefitsSummary = stats?.benefitsSummary;
@@ -105,11 +169,14 @@ export default function MemberDashboard() {
       <Navbar />
       <div className="pt-20 pb-12 px-4 sm:px-6 lg:px-8 max-w-7xl mx-auto">
         {/* Welcome */}
-        <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} className="mb-8">
-          <h1 className="font-display text-3xl font-bold text-white">
-            Welcome back, <span className="text-[#F0323C]">{member?.firstName}</span> 👋
-          </h1>
-          <p className="text-[#A3A6AB] mt-1">{format(new Date(), "EEEE, MMMM d, yyyy")}</p>
+        <motion.div initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} className="mb-8 flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div>
+            <h1 className="font-display text-3xl font-bold text-white">
+              Welcome back, <span className="text-[#F0323C]">{member?.firstName || trainer?.name || user?.email}</span>
+            </h1>
+            <p className="text-[#A3A6AB] mt-1">{format(new Date(), "EEEE, MMMM d, yyyy")}</p>
+          </div>
+          <AdminAccessSection />
         </motion.div>
 
         {/* Membership expiry warning */}
@@ -118,8 +185,14 @@ export default function MemberDashboard() {
             className="mb-6 bg-[#1A1B1E] rounded-xl p-4 border border-[#FBBF24]/30 flex items-center gap-3">
             <AlertCircle className="text-[#FBBF24] shrink-0" size={20} />
             <div>
-              <p className="text-[#FBBF24] font-semibold text-sm">Membership Expiring Soon</p>
-              <p className="text-[#A3A6AB] text-xs">Your {currentMembership?.tier} membership expires in {daysLeft} day{daysLeft !== 1 ? 's' : ''}.</p>
+              <p className="text-[#FBBF24] font-semibold text-sm">
+                {daysLeft === 0 ? 'Membership Expires Today' : 'Membership Expiring Soon'}
+              </p>
+              <p className="text-[#A3A6AB] text-xs">
+                {daysLeft === 0
+                  ? `Your ${currentMembership?.tier} membership is active through today.`
+                  : `Your ${currentMembership?.tier} membership expires in ${daysLeft} day${daysLeft !== 1 ? 's' : ''}.`}
+              </p>
             </div>
             <button onClick={() => navigate('/membership')} className="ml-auto btn-outline text-xs py-1.5 px-3">Renew</button>
           </motion.div>
@@ -174,6 +247,7 @@ export default function MemberDashboard() {
                       </p>
                       <p className="text-[11px] text-[#A3A6AB] flex items-center gap-1.5">
                         <Clock size={11} className="text-[#F0323C]" />
+                        {b.slot?.date ? `${getGymCalendarYmd(new Date(b.slot.date), gymTz)} · ` : ''}
                         {b.slot?.startTime} – {b.slot?.endTime}
                       </p>
                     </div>
@@ -225,7 +299,15 @@ export default function MemberDashboard() {
 
                   <div className="mb-2 flex justify-between text-xs text-[#A3A6AB]">
                     <span>Membership Duration</span>
-                    <span>{daysLeft > 0 ? `${daysLeft} days left` : 'Expired'}</span>
+                    <span>
+                      {isExpired
+                        ? 'Expired'
+                        : isFutureStart
+                        ? `Starts ${startYmd}`
+                        : daysLeft === 0
+                        ? 'Active through today (last day)'
+                        : `${daysLeft} days left`}
+                    </span>
                   </div>
                   <div className="h-2 rounded-full overflow-hidden bg-[#2A2C30]">
                     <div
@@ -298,10 +380,22 @@ export default function MemberDashboard() {
               <h2 className="font-semibold text-white flex items-center gap-2">
                 <Trophy size={18} className="text-[#FBBF24]" /> Recent Achievements
               </h2>
-              <button className="text-xs text-[#F0323C] hover:underline">View All</button>
+              <button
+                type="button"
+                onClick={() => {
+                  const next = !showAllAchievements;
+                  setShowAllAchievements(next);
+                  if (next && allAchievements.length === 0) {
+                    achievementApi.getAll().then((r) => setAllAchievements(r.data?.data || [])).catch(() => {});
+                  }
+                }}
+                className="text-xs text-[#F0323C] hover:underline"
+              >
+                {showAllAchievements ? 'Show Recent' : 'View All'}
+              </button>
             </div>
             <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-              {achievements.map((ma) => (
+              {(showAllAchievements ? achievements : achievements.slice(0, 4)).map((ma) => (
                 <div key={ma.id} className="bg-[#1A1B1E] border border-[#2A2C30] rounded-xl p-4 text-center shadow-md">
                   <div className="text-3xl mb-2">{ma.achievement.icon}</div>
                   <p className="text-xs font-semibold text-white mb-1">{ma.achievement.name}</p>
@@ -312,6 +406,26 @@ export default function MemberDashboard() {
                 </div>
               ))}
             </div>
+            {showAllAchievements && allAchievements.length > 0 && (
+              <div className="mt-4 pt-4 border-t border-[#2A2C30]">
+                <p className="text-xs text-[#A3A6AB] mb-3">All Available Badges</p>
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                  {allAchievements.map((ach: any) => {
+                    const earned = achievements.some((ma) => ma.achievementId === ach.id || ma.achievement?.id === ach.id);
+                    return (
+                      <div key={ach.id} className={`bg-[#101113] border rounded-xl p-3 text-center ${earned ? 'border-[#34D399]/40' : 'border-[#2A2C30] opacity-60'}`}>
+                        <div className="text-2xl mb-1">{ach.icon}</div>
+                        <p className="text-xs font-semibold text-white">{ach.name}</p>
+                        <p className="text-[11px] text-[#A3A6AB] mt-0.5">{ach.description}</p>
+                        <p className="text-[10px] mt-1 font-semibold text-[#FBBF24]">
+                          {earned ? 'Earned' : `+${ach.xpReward} XP`}
+                        </p>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </motion.div>
         )}
       </div>

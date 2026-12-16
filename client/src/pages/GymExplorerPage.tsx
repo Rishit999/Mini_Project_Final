@@ -11,8 +11,16 @@ import {
   hasCelebratedPayment,
   markPaymentCelebrated,
 } from '../config/celebrationConfig';
-import { membershipApi } from '../api/gym.api';
+import { gymApi, membershipApi } from '../api/gym.api';
+import { isExplicitDemoModeEnabled } from '../api/client';
 import { useAuthStore } from '../stores/authStore';
+
+const SECTION_ID_TO_TYPE: Record<string, string> = {
+  cardio: 'CARDIO',
+  weights: 'WEIGHTS',
+  yoga: 'YOGA',
+  pt: 'PERSONAL_TRAINING',
+};
 
 export default function GymExplorerPage() {
   const [selectedSection, setSelectedSection] = useState<string | null>(null);
@@ -21,12 +29,14 @@ export default function GymExplorerPage() {
   const location = useLocation();
   const { user, isAuthenticated } = useAuthStore();
 
-  // STEP 1 - Check preview parameter: /explore?giftPreview=1
+  const [occupancyByType, setOccupancyByType] = useState<Record<string, { currentOccupancy: number; capacity: number }> | null>(null);
+
+  // STEP 1 - Check preview parameter: /explore?giftPreview=1 (restricted to dev or explicit demo mode)
   const isPreviewMode = (() => {
     try {
       const params = new URLSearchParams(location.search);
       const isDev = Boolean((import.meta as any).env?.DEV);
-      return params.get('giftPreview') === '1' && (isDev || location.search.includes('giftPreview=1'));
+      return params.get('giftPreview') === '1' && (isDev || isExplicitDemoModeEnabled());
     } catch {
       return false;
     }
@@ -214,7 +224,43 @@ export default function GymExplorerPage() {
     return () => clearTimeout(timer);
   }, [showToast]);
 
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setOccupancyByType(null);
+      return;
+    }
+    let cancelled = false;
+    gymApi
+      .getOccupancy()
+      .then((res) => {
+        if (cancelled) return;
+        const secs = res.data?.data?.sections;
+        if (Array.isArray(secs)) {
+          const map: Record<string, { currentOccupancy: number; capacity: number }> = {};
+          for (const s of secs) {
+            map[String(s.type).toUpperCase()] = {
+              currentOccupancy: Number(s.currentOccupancy ?? 0),
+              capacity: Number(s.capacity ?? 0),
+            };
+          }
+          setOccupancyByType(map);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setOccupancyByType(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isAuthenticated]);
+
   const section = SECTIONS.find((s) => s.id === selectedSection);
+  const sectionTypeKey = section ? SECTION_ID_TO_TYPE[section.id] : undefined;
+  const liveOccupancy = sectionTypeKey && occupancyByType ? occupancyByType[sectionTypeKey] : null;
+  const liveOccupancyPct =
+    liveOccupancy && liveOccupancy.capacity > 0
+      ? Math.min(100, Math.round((liveOccupancy.currentOccupancy / liveOccupancy.capacity) * 100))
+      : null;
 
   return (
     <div className="min-h-screen bg-[#101113] flex flex-col select-none overflow-hidden">
@@ -304,16 +350,22 @@ export default function GymExplorerPage() {
                 </h2>
                 <p className="text-[#A3A6AB] text-xs leading-relaxed mb-4">{section.desc}</p>
 
-                {/* Live Availability Bar */}
+                {/* Live Occupancy Bar (real DB data when signed in; illustrative label for visitors) */}
                 <div className="mb-5 bg-[#101113] p-3 rounded-xl border border-[#2A2C30]">
                   <div className="flex justify-between text-xs text-[#A3A6AB] mb-1.5">
-                    <span>Current Section Load</span>
-                    <span className="text-[#34D399] font-semibold">Available</span>
+                    <span>{liveOccupancy ? 'Live Floor Occupancy' : 'Zone Floor Status'}</span>
+                    <span className="text-[#34D399] font-semibold">
+                      {liveOccupancy
+                        ? `${liveOccupancy.currentOccupancy}/${liveOccupancy.capacity} present (${liveOccupancyPct ?? 0}%)`
+                        : isAuthenticated
+                        ? 'Unavailable'
+                        : 'Sign in for live count'}
+                    </span>
                   </div>
                   <div className="h-2 rounded-full overflow-hidden bg-[#2A2C30]">
                     <div
                       className="h-full rounded-full transition-all duration-500 bg-[#F0323C]"
-                      style={{ width: '45%' }}
+                      style={{ width: `${liveOccupancyPct ?? 0}%` }}
                     />
                   </div>
                 </div>

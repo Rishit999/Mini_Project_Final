@@ -1,6 +1,7 @@
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { useAuthStore } from '../../stores/authStore';
 import { useNotificationStore } from '../../stores/notificationStore';
+import { authApi } from '../../api/auth.api';
 import {
   Dumbbell,
   LogOut,
@@ -21,7 +22,7 @@ import { useState, useRef, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 
 export default function Navbar() {
-  const { isAuthenticated, user, logout } = useAuthStore();
+  const { isAuthenticated, user, member, trainer, logout } = useAuthStore();
   const { notifications, markAsRead, markAllAsRead, clearAll, refreshForUser } = useNotificationStore();
   const navigate = useNavigate();
   const location = useLocation();
@@ -35,10 +36,12 @@ export default function Navbar() {
 
   const unreadCount = notifications.filter((n) => !n.read).length;
 
-  const handleLogout = () => {
-    const isAdmin = user?.role === 'ADMIN';
-    logout();
-    navigate(isAdmin ? '/admin/login' : '/');
+  const handleLogout = async () => {
+    try {
+      await authApi.logout();
+    } catch {}
+    logout({ broadcast: true });
+    navigate('/auth');
   };
   const isActive = (path: string) => location.pathname === path;
 
@@ -57,12 +60,17 @@ export default function Navbar() {
     };
   }, [showNotifs]);
 
+  const canAccessAdmin = Boolean(user?.canAccessAdmin);
+  const hasUserDashboard = Boolean(member || trainer || !canAccessAdmin);
+
   const links = isAuthenticated
     ? [
-        { to: user?.role === 'ADMIN' ? '/admin' : '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
-        ...(user?.role === 'ADMIN' ? [] : [{ to: '/book', label: 'Book Slot', icon: Calendar }]),
+        { to: hasUserDashboard ? '/dashboard' : '/admin', label: 'Dashboard', icon: LayoutDashboard },
+        ...(member ? [{ to: '/book', label: 'Book Slot', icon: Calendar }] : []),
         { to: '/history', label: 'History', icon: History },
         { to: '/occupancy', label: 'Live Gym', icon: Activity },
+        { to: '/settings/security', label: 'Security', icon: Shield },
+        ...(canAccessAdmin && hasUserDashboard ? [{ to: '/admin', label: 'Admin', icon: Shield }] : []),
       ]
     : [
         { to: '/explore', label: 'Explore', icon: Dumbbell },
@@ -206,7 +214,7 @@ export default function Navbar() {
 
                 <span className="text-xs text-[#A3A6AB]">{user?.email}</span>
                 <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${
-                  user?.role === 'ADMIN'
+                  canAccessAdmin
                     ? 'bg-[#FBBF24]/15 text-[#FBBF24] border border-[#FBBF24]/30'
                     : 'bg-[#F0323C] text-white shadow-sm'
                 }`}>

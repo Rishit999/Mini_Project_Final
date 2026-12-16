@@ -9,6 +9,7 @@ export const bookingApi = {
     trainerId?: number | null;
     couponCode?: string;
     paymentMethod: string;
+    idempotencyKey?: string;
   }) => apiClient.post('/bookings/checkout', data),
 
   validateCoupon: (data: {
@@ -23,8 +24,8 @@ export const bookingApi = {
   getTrainers: () =>
     apiClient.get('/bookings/trainers'),
 
-  getBenefitsStatus: () =>
-    apiClient.get('/bookings/benefits-status'),
+  getBenefitsStatus: (slotDate?: string) =>
+    apiClient.get('/bookings/benefits-status', { params: slotDate ? { slotDate } : undefined }),
 
   getBookings: () =>
     apiClient.get('/bookings'),

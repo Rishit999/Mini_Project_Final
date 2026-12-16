@@ -209,6 +209,20 @@ export function saveStoredBookings(bookings: any[], email?: string) {
   saveStoredUserBookings(allBks);
 }
 
+function hashDemoPassword(email: string, password: string): string {
+  const input = `gymverse-demo:${email.trim().toLowerCase()}:${password}`;
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + (i << 3);
+    h2 = Math.imul(h2, 0x85ebca6b);
+  }
+  return `demo_h1_${(h1 >>> 0).toString(16).padStart(8, '0')}_${(h2 >>> 0).toString(16).padStart(8, '0')}`;
+}
+
 export function getStoredRegisteredUsers(): any[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_REGISTERED_USERS);
@@ -219,11 +233,14 @@ export function getStoredRegisteredUsers(): any[] {
 
 export function saveStoredRegisteredUser(user: any) {
   const users = getStoredRegisteredUsers();
-  const existingIdx = users.findIndex((u) => u.email.toLowerCase() === user.email.toLowerCase());
+  const sanitized = { ...user };
+  delete sanitized.password;
+  const existingIdx = users.findIndex((u) => u.email.toLowerCase() === sanitized.email.toLowerCase());
   if (existingIdx >= 0) {
-    users[existingIdx] = { ...users[existingIdx], ...user };
+    users[existingIdx] = { ...users[existingIdx], ...sanitized };
+    delete users[existingIdx].password;
   } else {
-    users.push(user);
+    users.push(sanitized);
   }
   try {
     localStorage.setItem(STORAGE_KEY_REGISTERED_USERS, JSON.stringify(users));
@@ -772,7 +789,7 @@ export function getMockResponse(method: string, url: string, data?: any): any {
       firstName: data?.firstName || 'New',
       lastName: data?.lastName || 'Member',
       phone: data?.phone || '+91-9876543210',
-      password: String(data.password),
+      passwordHash: hashDemoPassword(regEmail, String(data.password)),
     };
     saveStoredRegisteredUser(newUser);
 
@@ -839,7 +856,13 @@ export function getMockResponse(method: string, url: string, data?: any): any {
     } else {
       const registeredUsers = getStoredRegisteredUsers();
       const foundUser = registeredUsers.find((u) => u.email.toLowerCase() === loginEmail);
-      if (foundUser && (foundUser.password === undefined || foundUser.password === password)) {
+      const expectedHash = foundUser?.passwordHash;
+      const passwordMatches = foundUser
+        ? expectedHash
+          ? expectedHash === hashDemoPassword(loginEmail, password)
+          : foundUser.password === undefined || foundUser.password === password
+        : false;
+      if (foundUser && passwordMatches) {
         const isAdmin = foundUser.role === 'ADMIN';
         matchedAccount = {
           id: foundUser.id,
@@ -919,6 +942,42 @@ export function getMockResponse(method: string, url: string, data?: any): any {
           totalXp: (confirmed.length + completed.length) * 50 + (activeEmail === 'demo@gymverse.com' ? 750 : 0),
           activeMembership: userMem && userMem.status === 'ACTIVE' ? userMem : null,
           benefitsSummary,
+        },
+      },
+    };
+  }
+
+  // Membership coupon validation
+  if (cleanUrl === '/memberships/validate-coupon' && method.toUpperCase() === 'POST') {
+    const codeClean = String(data?.code || '').trim().toUpperCase();
+    const coupon = getStoredCoupons().find((c) => c.code === codeClean && c.active !== false);
+    if (!coupon) {
+      return {
+        status: 400,
+        data: { success: false, error: 'Invalid or expired coupon code' },
+      };
+    }
+    const tierPrices: Record<string, number> = { BASIC: 999, STANDARD: 1999, PREMIUM: 2999, VIP: 4999 };
+    const tier = String(data?.tier || 'PREMIUM').toUpperCase();
+    const durationMonths = Number(data?.durationMonths) || 1;
+    const monthlyFee = tierPrices[tier] || 2999;
+    const durationDiscountFactor = durationMonths >= 12 ? 0.8 : durationMonths >= 6 ? 0.85 : durationMonths >= 3 ? 0.9 : 1;
+    const subtotal = Math.round(monthlyFee * durationMonths * durationDiscountFactor);
+    const discount =
+      coupon.discountType === 'PERCENT'
+        ? Math.min(subtotal, Math.round((subtotal * Number(coupon.value)) / 100))
+        : Math.min(subtotal, Number(coupon.value));
+    return {
+      status: 200,
+      data: {
+        success: true,
+        data: {
+          code: coupon.code,
+          discountType: coupon.discountType,
+          value: Number(coupon.value),
+          subtotal,
+          discount,
+          finalAmount: Math.max(0, subtotal - discount),
         },
       },
     };
