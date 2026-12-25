@@ -1,0 +1,18 @@
+node_modules/
+dist/
+build/
+.env
+.env.local
+.env.production
+*.log
+.DS_Store
+Thumbs.db
+
+# Prisma
+server/prisma/dev.db
+
+# Vite
+client/.vite/
+
+# Coverage
+coverage/
