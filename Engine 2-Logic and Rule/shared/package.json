@@ -1,0 +1,9 @@
+{
+  "name": "@gymverse/shared",
+  "version": "1.0.0",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "../server/node_modules/.bin/tsc -p tsconfig.json"
+  }
+}
